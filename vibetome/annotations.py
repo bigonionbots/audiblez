@@ -8,6 +8,11 @@ Per span the annotation is:
     {"type": "narration"|"dialogue", "speaker": str|null, "emotion": <EMOTIONS>,
      "intensity": 0.0-1.0, "pause_after_ms": int, "text": <the span's text>}
 
+plus, on a dialogue span, "as_narration": true when the quotes mark a term inside the narration
+rather than speech (The “treatments” were…). The segmenter sets this by default for quoted terms
+(Span.quoted_term); a stored true/false overrides it. Before synthesis, chapter_spans() merges
+such spans into the narration around them, so the sentence is spoken in one piece.
+
 Results are cached in a sidecar JSON (<book>.annotations.json), keyed by chapter number (the
 '#' column of the chapter table), paragraph index and a hash of the paragraph text. Reruns skip the LLM, an interrupted run
 resumes, and the file can be hand-edited: an entry is only replaced when its text changes.
@@ -24,7 +29,8 @@ from pathlib import Path
 EMOTIONS = ['neutral', 'happy', 'sad', 'angry', 'fearful', 'tense', 'tender', 'excited', 'somber', 'whisper']
 SPAN_TYPES = ['narration', 'dialogue']
 MAX_PAUSE_MS = 5000
-FORMAT = 'audiblez-annotations'
+FORMAT = 'vibetome-annotations'
+LEGACY_FORMATS = ('audiblez-annotations',)  # files written before the rename still load
 VERSION = 1
 
 # Lenient mapping of near-misses the model might produce. Anything else is invalid.
@@ -72,7 +78,7 @@ plus the previous and next paragraphs as context. Annotate ONLY the spans of the
 
 For each span return:
 - index: the span number, in the same order
-- type: copy the given type
+- type: copy the given type ("quoted term" spans are dialogue-shaped but part of the narration: copy "dialogue", speaker null, and the emotion of the surrounding narration)
 - speaker: for dialogue, the character's name if it can be inferred from the text or context, otherwise null. Always null for narration. Use the fullest name the text gives (e.g. "Dr. Lewis", not "the doctor") and spell it the same way every time. Never use a pronoun.
 - emotion: exactly one of {", ".join(EMOTIONS)}. Use "whisper" only when the text indicates whispering or hushed speech. Prefer "neutral" for plain description.
 - intensity: 0.0 to 1.0, how strongly the emotion should color the delivery (0.2 subtle, 0.5 clear, 0.9 extreme)
@@ -90,7 +96,8 @@ def text_hash(text):
 
 
 def build_user_prompt(paragraph, prev_text=None, next_text=None):
-    lines = [f'[{k}] ({s.type}) {s.text}' for k, s in enumerate(paragraph.spans)]
+    lines = [f'[{k}] ({"dialogue, quoted term" if s.quoted_term else s.type}) {s.text}'
+             for k, s in enumerate(paragraph.spans)]
     return (f'PREVIOUS PARAGRAPH (context only):\n{prev_text or "(none)"}\n\n'
             f'CURRENT PARAGRAPH:\n{paragraph.text}\n\n'
             f'SPANS TO ANNOTATE ({len(paragraph.spans)}):\n' + '\n'.join(lines) + '\n\n'
@@ -140,22 +147,77 @@ def validate_spans(data, expected_spans):
         pause = int(round(min(MAX_PAUSE_MS, max(0.0, _number(item.get('pause_after_ms'), f'span {k} pause_after_ms')))))
         speaker = item.get('speaker')
         speaker = speaker.strip() if isinstance(speaker, str) else None
+        as_narration = item.get('as_narration')
+        if as_narration is not None and not isinstance(as_narration, bool):
+            raise AnnotationError(f'span {k}: as_narration must be true or false')
         if exp.type == 'narration' or (speaker or '').lower() in NO_SPEAKER:
             speaker = None
-        out.append({'type': exp.type, 'speaker': speaker, 'emotion': emotion,
-                    'intensity': round(intensity, 2), 'pause_after_ms': pause, 'text': exp.text})
+        span = {'type': exp.type, 'speaker': speaker, 'emotion': emotion,
+                'intensity': round(intensity, 2), 'pause_after_ms': pause, 'text': exp.text}
+        _set_as_narration(span, exp, as_narration)
+        out.append(span)
     return out
 
 
+def _set_as_narration(span, exp, explicit):
+    """Store as_narration only when it is in effect, or when it overrides the segmenter's
+    default, so annotations without quoted terms are unchanged (and so are their fingerprints)."""
+    if exp.type != 'dialogue':
+        return
+    effective = getattr(exp, 'quoted_term', False) if explicit is None else explicit
+    if effective:
+        span['as_narration'] = True
+        span['speaker'] = None
+    elif getattr(exp, 'quoted_term', False):
+        span['as_narration'] = False
+
+
 def fallback_spans(expected_spans):
-    return [{'type': s.type, 'speaker': None, 'emotion': 'neutral', 'intensity': 0.0,
-             'pause_after_ms': 0, 'text': s.text} for s in expected_spans]
+    out = []
+    for s in expected_spans:
+        span = {'type': s.type, 'speaker': None, 'emotion': 'neutral', 'intensity': 0.0,
+                'pause_after_ms': 0, 'text': s.text}
+        _set_as_narration(span, s, None)
+        out.append(span)
+    return out
+
+
+def merge_narration(paragraph, spans):
+    """Fold dialogue spans marked as_narration into the narration around them, so a sentence
+    like 'The “treatments” were designed…' is one narration span. The merged span takes the
+    emotion and intensity of its first real narration span (or of its first span when there is
+    none) and the pause of its last span. spans must be aligned with paragraph.spans."""
+    if not any(sp.get('as_narration') for sp in spans) or len(spans) != len(paragraph.spans):
+        return spans
+    out, run = [], []
+
+    def flush():
+        if not run:
+            return
+        if len(run) == 1 and not run[0][1].get('as_narration'):
+            out.append(run[0][1])
+        else:
+            first, last = run[0][0], run[-1][0]
+            lead = next((sp for _, sp in run if sp['type'] == 'narration'), run[0][1])
+            out.append({'type': 'narration', 'speaker': None, 'emotion': lead['emotion'],
+                        'intensity': lead['intensity'], 'pause_after_ms': run[-1][1]['pause_after_ms'],
+                        'text': paragraph.text[first.start:last.end]})
+        run.clear()
+
+    for seg_span, sp in zip(paragraph.spans, spans):
+        if sp['type'] == 'narration' or sp.get('as_narration'):
+            run.append((seg_span, sp))
+        else:
+            flush()
+            out.append(sp)
+    flush()
+    return out
 
 
 def annotate_paragraph(engine, paragraph, prev_text=None, next_text=None, retries=1, log=print):
     """Returns (spans, status) where status is 'ok', 'retried' or 'fallback'.
     LLMUnavailable from the engine propagates, so the caller can abort the pass."""
-    from audiblez.llm_ollama import LLMUnavailable
+    from vibetome.llm_ollama import LLMUnavailable
     user = build_user_prompt(paragraph, prev_text, next_text)
     last_error = None
     for attempt in range(retries + 1):
@@ -185,8 +247,10 @@ class AnnotationStore:
             except json.JSONDecodeError as e:
                 # Never overwrite a file the user may have hand-edited into a broken state.
                 raise AnnotationError(f'{self.path} is not valid JSON ({e}). Fix or delete it and rerun.')
+            if self.data.get('format') in LEGACY_FORMATS:
+                self.data['format'] = FORMAT  # upgraded on the next save
             if self.data.get('format') != FORMAT:
-                raise AnnotationError(f'{self.path} is not an audiblez annotations file')
+                raise AnnotationError(f'{self.path} is not a VibeTome annotations file')
         else:
             self.data = {'format': FORMAT, 'version': VERSION, 'emotions': EMOTIONS, 'chapters': {}}
         if book:
@@ -251,11 +315,12 @@ class AnnotationStore:
 
 def chapter_spans(store, chapter_index, paragraphs, log=print):
     """Annotations for every paragraph of a chapter, for synthesis. Paragraphs missing from
-    the sidecar get neutral spans."""
+    the sidecar get neutral spans. Quoted terms are merged into their narration (merge_narration),
+    so the result is no longer aligned span-for-span with the segmenter."""
     out = []
     for p in paragraphs:
         spans = store.lookup(chapter_index, p, log=log)
-        out.append(spans if spans is not None else fallback_spans(p.spans))
+        out.append(merge_narration(p, spans if spans is not None else fallback_spans(p.spans)))
     return out
 
 

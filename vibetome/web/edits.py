@@ -17,7 +17,7 @@ import os
 import zipfile
 from pathlib import Path
 
-from audiblez import readalong as ra, segmenter as seg
+from vibetome import readalong as ra, segmenter as seg
 
 MAX_PARAGRAPH_CHARS = 20000
 

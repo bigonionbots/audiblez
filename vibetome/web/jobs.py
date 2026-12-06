@@ -1,4 +1,4 @@
-"""Job persistence and the single background worker that runs audiblez.core.main.
+"""Job persistence and the single background worker that runs vibetome.core.main.
 
 Each job lives in DATA_DIR/jobs/<id>/:
     job.json      state (rewritten atomically)
@@ -26,6 +26,8 @@ import traceback
 from pathlib import Path
 
 ACTIVE_STATES = ('queued', 'running')
+# Per-chapter intermediates in out/. Kept, they let a re-run regenerate only changed chapters.
+CHAPTER_CACHE_GLOBS = ('*.wav', '*.timing.json', '*.fingerprint')
 JOB_ID_RE = re.compile(r'^[0-9a-f]{12}$')
 
 
@@ -160,7 +162,7 @@ class JobStore:
     def create_from_upload(self, original_filename, epub_bytes):
         """Parse the epub and create a 'draft' job the user can configure before starting."""
         from ebooklib import epub
-        from audiblez.core import find_document_chapters_and_extract_texts, find_good_chapters, find_cover, \
+        from vibetome.core import find_document_chapters_and_extract_texts, find_good_chapters, find_cover, \
             chapter_beginning_one_liner
 
         job_id = secrets.token_hex(6)
@@ -228,8 +230,12 @@ class JobStore:
             self.save(job)
         return job
 
-    def start(self, job_id, voice, speed, chapter_indexes, device=None, readalong='word', annotation=None):
-        """annotation: None, or {'annotate': bool, 'annotate_only': bool, 'ollama_url': str, 'ollama_model': str}."""
+    def start(self, job_id, voice, speed, chapter_indexes, device=None, readalong='word', annotation=None,
+              engine='kokoro'):
+        """annotation: None, or {'annotate': bool, 'annotate_only': bool, 'ollama_url': str, 'ollama_model': str}.
+        engine: 'kokoro' or 'qwen' (Qwen3-TTS; voices come from the book's cast)."""
+        if engine not in ('kokoro', 'qwen'):
+            raise ValueError(f'Unknown engine {engine}')
         annotation = annotation or {}
         annotate = bool(annotation.get('annotate') or annotation.get('annotate_only'))
         with self.lock:
@@ -249,7 +255,7 @@ class JobStore:
             job.update(annotate=annotate, annotate_only=bool(annotation.get('annotate_only')),
                        ollama_url=annotation.get('ollama_url') or None, ollama_model=annotation.get('ollama_model') or None,
                        annotation=None, building=None)
-            job.update(voice=voice, speed=speed, device=device, readalong=readalong or None, epub_size=None,
+            job.update(voice=voice, speed=speed, device=device, readalong=readalong or None, epub_size=None, engine=engine,
                        state='queued', message='', progress=0, eta=None,
                        processed_chars=0, queued_at=time.time(), started_at=None, finished_at=None,
                        output_size=None,
@@ -275,7 +281,7 @@ class JobStore:
 
     def chapter_text(self, job_id, chapter_index):
         """Paragraphs of a section: original text, current (possibly edited) text, edited flag."""
-        from audiblez.web import edits
+        from vibetome.web import edits
         job = self.get(job_id)
         ch = next((c for c in job['chapters'] if c['index'] == chapter_index), None)
         if ch is None:
@@ -293,7 +299,7 @@ class JobStore:
         """Replace a section's edits. texts: {block index: text}; paragraphs left out, or equal to
         the original, are reverted. Updates the section's char count and preview, and deletes its
         generated audio so the next run can't reuse audio for the old text."""
-        from audiblez.web import edits
+        from vibetome.web import edits
         with self.lock:
             job = self.get(job_id)
             if job['state'] in ACTIVE_STATES:
@@ -335,14 +341,14 @@ class JobStore:
         return ch
 
     def chapter_annotations(self, job_id, chapter_index):
-        from audiblez.web import annotation_edits
+        from vibetome.web import annotation_edits
         job = self.get(job_id)
         return annotation_edits.chapter_view(self.dir(job_id), self._chapter(job, chapter_index))
 
     def edit_annotation(self, job_id, chapter_index, action, block, **kw):
         """action: 'update' (span_index, fields), 'revert' or 'reannotate'. Refused while the job runs,
         because the running job owns the sidecar."""
-        from audiblez.web import annotation_edits as ae
+        from vibetome.web import annotation_edits as ae
         with self.lock:
             job = self.get(job_id)
             if job['state'] in ACTIVE_STATES:
@@ -354,7 +360,7 @@ class JobStore:
         elif action == 'revert':
             view = ae.revert_paragraph(job_dir, ch, block)
         elif action == 'reannotate':
-            from audiblez.llm_ollama import OllamaEngine
+            from vibetome.llm_ollama import OllamaEngine
             engine = OllamaEngine(url=job.get('ollama_url'), model=job.get('ollama_model'))
             view = ae.reannotate_paragraph(job_dir, ch, block, engine)
         else:
@@ -365,6 +371,50 @@ class JobStore:
                 job['annotations_size'] = sidecar.stat().st_size
                 self.save(job)
         return view
+
+    # ---------- Qwen3-TTS cast ----------
+
+    def cast(self, job_id, action='view', **kw):
+        """action: 'view', 'save' (narrator, dialogue, voices) or 'suggest' (redo_auto). Changes are
+        refused while the job runs; they apply to the next run."""
+        from vibetome.web import cast_edits
+        with self.lock:
+            job = self.get(job_id)
+            if action != 'view' and job['state'] in ACTIVE_STATES:
+                raise ValueError('Wait for the job to finish (or cancel it) before changing the cast')
+        job_dir = self.dir(job_id)
+        if action == 'view':
+            return cast_edits.view(job_dir)
+        if action == 'save':
+            return cast_edits.save(job_dir, kw.get('narrator'), kw.get('dialogue'), kw.get('voices'))
+        if action == 'suggest':
+            from vibetome.llm_ollama import OllamaEngine
+            llm = OllamaEngine(url=kw.get('ollama_url') or job.get('ollama_url'),
+                               model=kw.get('ollama_model') or job.get('ollama_model'))
+            return cast_edits.suggest(job_dir, llm, redo_auto=kw.get('redo_auto', False))
+        raise ValueError(f'Unknown action {action}')
+
+    # ---------- per-chapter audio cache ----------
+
+    def cache_files(self, job_id):
+        out = self.dir(job_id) / 'out'
+        return [f for g in CHAPTER_CACHE_GLOBS for f in out.glob(g) if f.is_file()]
+
+    def cache_size(self, job_id):
+        return sum(f.stat().st_size for f in self.cache_files(job_id))
+
+    def free_space(self, job_id):
+        """Delete the per-chapter audio of a book. The .m4b and read-along EPUB stay; the next
+        run regenerates every chapter."""
+        with self.lock:
+            job = self.get(job_id)
+            if job['state'] in ACTIVE_STATES:
+                raise ValueError('Wait for the job to finish (or cancel it) before freeing space')
+            files = self.cache_files(job_id)
+            freed = sum(f.stat().st_size for f in files)
+            for f in files:
+                f.unlink(missing_ok=True)
+            return freed
 
     def delete(self, job_id):
         with self.lock:
@@ -380,7 +430,7 @@ class JobStore:
     def start_workers(self):
         _install_tee()
         for device in self.devices:
-            threading.Thread(target=self._worker_loop, args=(device,), name=f'audiblez-worker-{device}',
+            threading.Thread(target=self._worker_loop, args=(device,), name=f'vibetome-worker-{device}',
                              daemon=True).start()
 
     def _worker_loop(self, device):
@@ -407,7 +457,7 @@ class JobStore:
                         self.running[device] = None
 
     def _run(self, job):
-        import audiblez.core as core
+        import vibetome.core as core
         from ebooklib import epub
 
         job_id = job['id']
@@ -416,7 +466,7 @@ class JobStore:
         out_dir.mkdir(exist_ok=True)
         epub_path = job_dir / 'book.epub'
         chapter_by_index = {c['index']: c for c in job['chapters']}
-        from audiblez.web import edits as text_edits
+        from vibetome.web import edits as text_edits
         user_edits = text_edits.load_edits(job_dir)
         # Every mode runs from this copy; same file name, so outputs stay out/book.*
         run_epub = text_edits.build_edited_epub(epub_path, job_dir / 'edited' / 'book.epub', user_edits)
@@ -483,7 +533,8 @@ class JobStore:
                       selected_chapters=selected, post_event=post_event, device=job['device'],
                       readalong=job.get('readalong'), annotate=job.get('annotate', False),
                       annotate_only=job.get('annotate_only', False), ollama_url=job.get('ollama_url'),
-                      ollama_model=job.get('ollama_model'), emotion_map=self.emotion_map, annotations_path=sidecar)
+                      ollama_model=job.get('ollama_model'), emotion_map=self.emotion_map, annotations_path=sidecar,
+                      engine=job.get('engine') or 'kokoro', cast_path=out_dir / 'book.cast.json')
             m4b = out_dir / 'book.m4b'
             readalong_epub = out_dir / 'book_readalong.epub'
             with self.lock:
@@ -510,7 +561,7 @@ class JobStore:
                         else:
                             job['message'] = 'The read-along EPUB could not be created. See the log for details.'
                     if not self.keep_wavs:
-                        for f in [*out_dir.glob('*.wav'), *out_dir.glob('*.timing.json'), *out_dir.glob('*.fingerprint')]:
+                        for f in self.cache_files(job['id']):
                             f.unlink()
                 else:
                     job.update(state='failed', message='No .m4b was produced. See the log for ffmpeg errors.')

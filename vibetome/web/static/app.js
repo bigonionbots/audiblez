@@ -48,7 +48,8 @@ function deviceLabel(d) {
   return `GPU ${d.id.split(':')[1]} · ${d.name}${d.memory_gb ? ` (${d.memory_gb} GB)` : ''}`;
 }
 // Rough throughput figures from the README: ~600 chars/s on a T4 GPU, ~60 chars/s on CPU.
-const guessRate = id => isGpuDevice(id) ? 600 : 60;
+const guessRate = (id, engine) => engine === 'qwen' ? (isGpuDevice(id) ? 13 : 1) : (isGpuDevice(id) ? 600 : 60);
+const qwenInfo = () => (info && info.engines && info.engines.qwen) || { available: false, presets: [] };
 
 // ---------- sidebar ----------
 function renderJobList() {
@@ -129,7 +130,10 @@ async function selectJob(id) {
     ollamaUrl: job.ollama_url || localStorageGet('ollama_url') || info.ollama.url,
     ollamaModel: job.ollama_model || localStorageGet('ollama_model') || info.ollama.model,
     selected: new Set(job.chapters.filter(c => c.selected).map(c => c.index)),
+    engine: job.state === 'draft' ? (localStorageGet('engine') || 'kokoro') : (job.engine || 'kokoro'),
   };
+  if (!qwenInfo().available) edit.engine = 'kokoro';
+  cast = null;
   settingsOpen = job.state !== 'done';
   lastRowsKey = '';
   buildView();
@@ -180,6 +184,12 @@ function buildView() {
   sel.value = edit.voice;
   sel.onchange = () => { edit.voice = sel.value; localStorageSet('voice', sel.value); updateReadalongHint(); };
 
+  const engSel = $('[data-field=engine]', root);
+  engSel.querySelector('option[value=qwen]').disabled = !qwenInfo().available;
+  engSel.value = edit.engine;
+  engSel.onchange = () => { edit.engine = engSel.value; localStorageSet('engine', engSel.value); applyEngine(); };
+  setupCastBox(root);
+
   const raSel = $('[data-field=readalong]', root);
   raSel.value = edit.readalong === 'sentence' ? 'word' : edit.readalong;
   raSel.onchange = () => { edit.readalong = raSel.value; localStorageSet('readalong', raSel.value); updateReadalongHint(); updateSummary(); };
@@ -200,6 +210,7 @@ function buildView() {
   const firstSel = j.chapters.find(c => c.selected && c.preview) || j.chapters.find(c => c.preview);
   $('[data-field=preview-text]', root).value = firstSel ? firstSel.preview.replace(/…$/, '') : 'Hello! This is a short preview of the selected voice.';
 
+  applyEngine();
   root.addEventListener('click', onViewClick);
   $('details.log-card', root).addEventListener('toggle', e => { if (e.target.open) refreshLog(); });
 }
@@ -271,7 +282,7 @@ function updateDeviceHint() {
 function updateReadalongHint() {
   if (!view) return;
   const hint = $('.readalong-hint', view);
-  const english = 'ab'.includes(edit.voice[0]);
+  const english = edit.engine === 'qwen' || 'ab'.includes(edit.voice[0]);
   hint.textContent = {
     word: english
       ? 'Also creates an EPUB 3 with the audio built in. Reading apps that support it (Thorium, Apple Books, BookFusion) highlight each word as it is spoken.'
@@ -292,6 +303,9 @@ function onViewClick(e) {
     'sel-none': () => setSelection([]),
     'sel-auto': () => setSelection(current.chapters.filter(c => c.auto).map(c => c.index)),
     'refresh-models': refreshModels,
+    'cast-preview': () => castPreview(btn),
+    'cast-suggest': () => castSuggest(btn),
+    'free-space': freeSpace,
   };
   if (actions[act]) { if (act !== 'download') e.preventDefault(); actions[act](); }
 }
@@ -309,6 +323,10 @@ function updateView() {
   if (!view || !current) return;
   const j = current, root = view;
   const active = ACTIVE.includes(j.state);
+  if (edit.engine === 'qwen' && cast && cast.state !== j.state) {  // a run may have picked voices: reload
+    cast.state = j.state;
+    loadCast();
+  }
 
   const pill = $('.pill.state', root);
   pill.className = `pill state ${j.state}`; pill.textContent = j.state;
@@ -381,6 +399,11 @@ function updateView() {
     const took = j.finished_at && j.started_at ? ` · generated in ${fmtDuration(j.finished_at - j.started_at)}` : '';
     $('.result-info', root).textContent = `${fmtBytes(j.output_size)}` + (j.epub_size ? ` + ${fmtBytes(j.epub_size)} read-along EPUB` : '') + (j.annotate ? ' · emotion-annotated' : '') + ` · voice ${j.voice} · ${Number(j.speed).toFixed(2)}×${took}` + (j.device_name ? ` on ${j.device_name}` : '');
   }
+
+  const cacheRow = $('.cache-row', root);
+  cacheRow.hidden = !(j.state === 'done' && j.cache_bytes > 0);
+  $('.cache-info', root).textContent = `Chapter audio kept: ${fmtBytes(j.cache_bytes || 0)}. ` +
+    'Re-runs then only regenerate the chapters you change.';
 
   // error / cancelled
   const err = $('[data-part=error]', root);
@@ -603,7 +626,7 @@ const EMO_LABEL = e => e[0].toUpperCase() + e.slice(1);
 
 function emoTooltip(s, v) {
   if (v.state === 'stale' || v.state === 'missing') return 'Not annotated for the current text';
-  const who = s.type === 'dialogue' ? (s.speaker || 'unknown speaker') : 'narration';
+  const who = s.as_narration ? 'quoted term, read as narration' : s.type === 'dialogue' ? (s.speaker || 'unknown speaker') : 'narration';
   const parts = [`${who} · ${s.emotion} ${Number(s.intensity).toFixed(1)}`];
   if (s.pause_after_ms) parts.push(`pause ${s.pause_after_ms} ms`);
   if (s.flags && s.flags.length) parts.push(`⚑ ${s.flags.join(', ')}`);
@@ -632,10 +655,10 @@ function renderEmoParagraph(p, active) {
     const el = document.createElement('span');
     const annotated = v.state === 'ok' || v.state === 'invalid';
     const emo = annotated ? sp.emotion : 'neutral';
-    el.className = `emo ${emo === 'neutral' ? 'neutral' : ''}` + (sp.flags && sp.flags.length ? ' flagged' : '');
+    el.className = `emo ${emo === 'neutral' ? 'neutral' : ''}` + (sp.flags && sp.flags.length ? ' flagged' : '') + (sp.as_narration ? ' as-narration' : '');
     el.style.setProperty('--emo', `var(--emo-${emo})`);
     // Light tints, so long passages stay readable; narration fainter than dialogue.
-    const strength = (0.07 + 0.30 * (annotated ? sp.intensity : 0)) * (sp.type === 'narration' ? 0.65 : 1);
+    const strength = (0.07 + 0.30 * (annotated ? sp.intensity : 0)) * (sp.type === 'narration' || sp.as_narration ? 0.65 : 1);
     el.style.setProperty('--a', strength.toFixed(3));
     el.dataset.block = p.block; el.dataset.k = k; el.dataset.emotion = emo;
     el.textContent = sp.text;
@@ -735,7 +758,8 @@ function openPop(el) {
   const block = Number(el.dataset.block), k = Number(el.dataset.k);
   const v = tv.ann.blocks[block], sp = v.spans[k];
   const canEdit = tv.unlocked && !tvActive();
-  const head = `<div class="pop-head"><strong>${sp.type === 'dialogue' ? 'Dialogue' : 'Narration'}</strong>
+  const kind = sp.as_narration ? 'Quoted term · read as narration' : sp.type === 'dialogue' ? 'Dialogue' : 'Narration';
+  const head = `<div class="pop-head"><strong>${kind}</strong>
     <button type="button" class="btn ghost small" data-td="pop-close" aria-label="Close">✕</button></div>
     <div class="pop-quote">${escapeHtml(sp.text)}</div>`;
   if (v.state === 'stale' || v.state === 'missing') {
@@ -754,7 +778,9 @@ function openPop(el) {
       <label>Intensity <input type="range" min="0" max="1" step="0.05" value="${sp.intensity}" data-pop="intensity" ${dis}>
         <output>${Number(sp.intensity).toFixed(2)}</output></label>
       <label>Pause after <input type="number" min="0" max="5000" step="50" value="${sp.pause_after_ms}" data-pop="pause" ${dis}><span class="hint">ms</span></label>
-      ${sp.type === 'dialogue' ? `<label>Speaker <input type="text" list="pop-speakers" value="${escapeHtml(sp.speaker || '')}" placeholder="unknown" data-pop="speaker" ${dis}><span></span></label>
+      ${sp.type === 'dialogue' ? `<label class="pop-check" title="Quotes around a word or title inside the narration, not speech. It is read as part of the narrator's sentence.">
+          <input type="checkbox" data-pop="as-narration" ${sp.as_narration ? 'checked' : ''} ${dis}> Not speech: part of the narration${sp.quoted_term ? ' <span class="hint">(detected)</span>' : ''}</label>
+        <label data-pop-row="speaker" ${sp.as_narration ? 'hidden' : ''}>Speaker <input type="text" list="pop-speakers" value="${escapeHtml(sp.speaker || '')}" placeholder="unknown" data-pop="speaker" ${dis}><span></span></label>
         <datalist id="pop-speakers">${speakers}</datalist>` : ''}
       <div class="pop-foot">
         <button type="button" class="btn ghost small" data-td="reannotate" data-block="${block}" ${dis} title="Ask the LLM again for this paragraph">↻ Re-annotate</button>
@@ -765,6 +791,8 @@ function openPop(el) {
     pop.dataset.emotion = sp.emotion;
     const range = $('[data-pop=intensity]', pop);
     range.oninput = () => { range.nextElementSibling.textContent = Number(range.value).toFixed(2); };
+    const asNarr = $('[data-pop=as-narration]', pop);
+    if (asNarr) asNarr.onchange = () => { $('[data-pop-row=speaker]', pop).hidden = asNarr.checked; };
   }
   pop.dataset.block = block; pop.dataset.k = k;
   pop.hidden = false;
@@ -786,8 +814,10 @@ async function popSave() {
   if (Math.abs(inten - sp.intensity) > 1e-9) body.intensity = inten;
   const pause = Math.round(Number($('[data-pop=pause]', pop).value) || 0);
   if (pause !== sp.pause_after_ms) body.pause_after_ms = pause;
+  const asNarr = $('[data-pop=as-narration]', pop);
+  if (asNarr && asNarr.checked !== !!sp.as_narration) body.as_narration = asNarr.checked;
   const spk = $('[data-pop=speaker]', pop);
-  if (spk) {
+  if (spk && !(asNarr && asNarr.checked)) {
     const name = spk.value.trim();
     if (name && name !== sp.speaker) body.speaker = name;
     if (!name && sp.speaker) body.clear_speaker = true;
@@ -905,13 +935,14 @@ function updateSummary() {
   if (!view) return;
   const chosen = current.chapters.filter(c => edit.selected.has(c.index));
   const chars = chosen.reduce((s, c) => s + c.chars, 0);
-  const secs = chars / guessRate(edit.device);
+  const qwen = edit.engine === 'qwen';
+  const secs = chars / guessRate(edit.device, edit.engine);
   // Audio length: roughly 15 chars per second of speech at 1x.
-  const audio = chars / 15 / (edit.speed || 1);
+  const audio = chars / 15 / (qwen ? 1 : edit.speed || 1);
   $('.selection-summary', view).textContent = chosen.length
     ? `${chosen.length} of ${current.chapters.length} sections · ${fmtInt(chars)} chars · ≈${fmtDuration(audio)} of audio · roughly ${fmtDuration(secs)} to generate on ${isGpuDevice(edit.device) ? 'GPU' : 'CPU'}` +
       (edit.annotate && edit.annotateOnly ? ' · annotation only, no audio'
-        : (edit.annotate ? ' · + emotion annotation pass first' : '') + (edit.readalong !== 'off' ? ' · + read-along EPUB' : ''))
+        : (qwen ? ' · Qwen3-TTS' : '') + (edit.annotate ? ' · + emotion annotation pass first' : '') + (edit.readalong !== 'off' ? ' · + read-along EPUB' : ''))
     : 'Select at least one section.';
   $('[data-act=start]', view).disabled = chosen.length === 0;
 }
@@ -926,7 +957,7 @@ async function startJob() {
         voice: edit.voice, speed: edit.speed, chapters: [...edit.selected], device: edit.device,
         readalong: edit.annotate && edit.annotateOnly ? 'off' : edit.readalong,
         annotate: edit.annotate, annotate_only: edit.annotate && edit.annotateOnly,
-        ollama_url: edit.ollamaUrl, ollama_model: edit.ollamaModel,
+        ollama_url: edit.ollamaUrl, ollama_model: edit.ollamaModel, engine: edit.engine,
       }),
     });
     lastRowsKey = '';
@@ -938,8 +969,141 @@ async function startJob() {
   }
 }
 
+// ---------- Qwen3-TTS engine and cast ----------
+let cast = null;  // GET /api/jobs/<id>/cast for the current job
+
+function applyEngine() {
+  if (!view) return;
+  const qwen = edit.engine === 'qwen';
+  view.querySelectorAll('[data-kokoro]').forEach(el => { el.hidden = qwen; });
+  $('[data-part=cast]', view).hidden = !qwen;
+  const q = qwenInfo();
+  $('.engine-hint', view).textContent = !q.available ? 'Qwen3-TTS is not installed in this image.'
+    : qwen ? 'Much more natural, with a voice per character, but slow: about as long to make as to listen to. Turn on emotion annotation to give each character their own voice and delivery.'
+      : 'Fast: a whole book in well under an hour on a GPU.';
+  updateReadalongHint(); updateSummary();
+  if (qwen && !cast) loadCast();
+}
+
+function presetOptions(sel, extra) {
+  const opts = (extra || []).map(([v, label]) => new Option(label, v));
+  for (const p of qwenInfo().presets) {
+    opts.push(new Option(`${p.label} · ${p.gender}, ${p.age} · ${p.description.toLowerCase()} (${p.native})`, p.id));
+  }
+  sel.replaceChildren(...opts);
+}
+
+function setupCastBox(root) {
+  if (!qwenInfo().available) return;
+  const nar = $('[data-cast=narrator]', root), dia = $('[data-cast=dialogue]', root);
+  presetOptions(nar);
+  presetOptions(dia, [['narrator', 'The narrator’s voice']]);
+  nar.onchange = () => saveCast({ narrator: nar.value });
+  dia.onchange = () => saveCast({ dialogue: dia.value });
+}
+
+async function loadCast() {
+  if (!current) return;
+  try { cast = Object.assign(await api(`/api/jobs/${current.id}/cast`), { state: current.state }); renderCast(); }
+  catch (e) { $('.cast-hint', view).textContent = `Could not load the cast: ${e.message}`; }
+}
+
+async function saveCast(body) {
+  try {
+    cast = Object.assign(await api(`/api/jobs/${current.id}/cast`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    }), { state: current.state });
+  } catch (e) { alert(e.message); }
+  renderCast();
+}
+
+function renderCast() {
+  if (!view || !cast) return;
+  $('[data-cast=narrator]', view).value = cast.narrator;
+  $('[data-cast=dialogue]', view).value = cast.dialogue;
+  const box = $('.cast-characters', view);
+  const rows = [];
+  if (cast.characters.length) {
+    rows.push(...['Character', 'Lines', 'Voice', ''].map(t => Object.assign(document.createElement('div'), { className: 'head', textContent: t })));
+  }
+  for (const c of cast.characters.slice(0, 60)) {
+    const who = document.createElement('div');
+    who.className = 'who';
+    who.innerHTML = `<div><strong></strong>${c.source ? `<span class="src" title="${c.source === 'user' ? 'Chosen by you' : 'Picked automatically'}">${c.source === 'user' ? 'you' : 'auto'}</span>` : ''}</div><div class="aka"></div>`;
+    $('strong', who).textContent = c.names[0];
+    $('.aka', who).textContent = c.names.length > 1 ? `also ${c.names.slice(1).join(', ')}` : (c.sample || '');
+    $('.aka', who).title = c.sample || '';
+    const lines = Object.assign(document.createElement('div'), { className: 'lines', textContent: c.lines });
+    const sel = document.createElement('select');
+    presetOptions(sel, [['', c.voice ? 'Pick automatically next run' : 'Other characters’ voice (until picked)'], ['narrator', 'The narrator’s voice']]);
+    sel.value = c.voice || '';
+    sel.onchange = () => saveCast({ voices: { [c.key]: sel.value || null } });
+    const play = Object.assign(document.createElement('button'), { type: 'button', className: 'btn ghost small', textContent: '▶', title: 'Preview with one of their lines' });
+    play.dataset.act = 'cast-preview'; play.dataset.key = c.key;
+    rows.push(who, lines, sel, play);
+  }
+  box.replaceChildren(...rows);
+  const active = ['queued', 'running'].includes(current.state);
+  view.querySelectorAll('.cast-box select').forEach(s => { s.disabled = active; });
+  $('[data-act=cast-suggest]', view).disabled = active || !cast.characters.some(c => !c.voice);
+  $('.cast-hint', view).textContent = active ? 'The cast can be changed once this run is over.'
+    : !cast.annotated ? 'Characters show up here after emotion annotation. Turn it on and voices are picked for them automatically; you can change them afterwards.'
+      : cast.characters.length ? `${cast.characters.length} speaking character${cast.characters.length > 1 ? 's' : ''} found in the annotations.`
+        : 'No named speakers in the annotations yet.';
+}
+
+async function castSuggest(btn) {
+  const label = btn.textContent;
+  btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Asking the LLM…';
+  try {
+    cast = Object.assign(await api(`/api/jobs/${current.id}/cast/suggest`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ollama_url: edit.ollamaUrl, ollama_model: edit.ollamaModel }),
+    }), { state: current.state });
+  } catch (e) { alert(`Could not pick voices: ${e.message}`); }
+  btn.textContent = label;
+  renderCast();
+}
+
+async function castPreview(btn) {
+  if (!cast) return;
+  let voice, text;
+  if (btn.dataset.role) {
+    voice = btn.dataset.role === 'narrator' ? cast.narrator : cast.dialogue;
+    if (voice === 'narrator') voice = cast.narrator;
+    text = btn.dataset.role === 'narrator' ? $('[data-field=preview-text]', view).value.trim().slice(0, 300)
+      : '“I suppose you had better come in, then,” she said. “Mind the step.”';
+  } else {
+    const c = cast.characters.find(x => x.key === btn.dataset.key);
+    voice = (c && c.voice) || cast.dialogue;
+    if (voice === 'narrator') voice = cast.narrator;
+    text = (c && c.sample) || 'Hello there.';
+  }
+  const label = btn.textContent;
+  btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>';
+  btn.title = 'The first preview also loads the model, which can take up to a minute';
+  try {
+    const blob = await api('/api/qwen/preview', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ voice, text: text || 'Hello there.', device: edit.device }),
+    });
+    const audio = $('.cast-audio', view);
+    if (audio.src) URL.revokeObjectURL(audio.src);
+    audio.src = URL.createObjectURL(blob);
+    audio.play().catch(() => {});
+  } catch (e) { alert(`Preview failed: ${e.message}`); }
+  btn.disabled = false; btn.textContent = label; btn.title = 'Preview';
+}
+
 async function cancelJob() {
   try { current = await api(`/api/jobs/${current.id}/cancel`, { method: 'POST' }); updateView(); refreshJobs(); }
+  catch (e) { alert(e.message); }
+}
+
+async function freeSpace() {
+  if (!confirm(`Delete the kept chapter audio of "${current.title}" (${fmtBytes(current.cache_bytes || 0)})?\n\n` +
+    'The audiobook and read-along EPUB stay. The next run regenerates every chapter instead of only the changed ones.')) return;
+  try { current = await api(`/api/jobs/${current.id}/free-space`, { method: 'POST' }); updateView(); }
   catch (e) { alert(e.message); }
 }
 
@@ -1018,8 +1182,9 @@ async function tick() {
   }
 }
 
-function localStorageGet(k) { try { return localStorage.getItem(`audiblez.${k}`); } catch (_) { return null; } }
-function localStorageSet(k, v) { try { localStorage.setItem(`audiblez.${k}`, v); } catch (_) {} }
+// Settings saved before the rename ("audiblez.*") are still read.
+function localStorageGet(k) { try { return localStorage.getItem(`vibetome.${k}`) ?? localStorage.getItem(`audiblez.${k}`); } catch (_) { return null; } }
+function localStorageSet(k, v) { try { localStorage.setItem(`vibetome.${k}`, v); } catch (_) {} }
 
 async function init() {
   info = await api('/api/info');

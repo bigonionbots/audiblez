@@ -1,6 +1,6 @@
 """Read-along EPUB generation (EPUB 3 Media Overlays).
 
-Audiblez synthesizes the audio from the book's own text, so the timing of every sentence
+VibeTome synthesizes the audio from the book's own text, so the timing of every sentence
 (and, for English voices, every word) is known exactly. No forced alignment is needed.
 
 Flow:
@@ -38,7 +38,7 @@ CONTAINER_NS = 'urn:oasis:names:tc:opendocument:xmlns:container'
 NCX_NS = 'http://www.daisy.org/z3986/2005/ncx/'
 
 ACTIVE_CLASS = '-epub-media-overlay-active'
-ASSET_DIR = 'audiblez'  # folder (next to the OPF) for the added audio/SMIL/CSS files
+ASSET_DIR = 'vibetome'  # folder (next to the OPF) for the added audio/SMIL/CSS files
 
 BLOCK_TAGS = {'p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote', 'dd', 'dt', 'figcaption',
               'td', 'th', 'pre', 'caption', 'address', 'section', 'article', 'aside', 'header', 'footer', 'main',

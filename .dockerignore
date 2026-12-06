@@ -5,10 +5,11 @@ venv
 **/__pycache__
 *.pyc
 data
-audiblez-data
+vibetome-data
 samples
 imgs
 test
 *.wav
 *.m4b
 *.epub
+experiments

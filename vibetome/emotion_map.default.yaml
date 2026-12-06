@@ -31,3 +31,24 @@ emotions:
   whisper: {speed: 0.90, pause_ms: 200, gain: 0.60}
   # Voice blends are optional and language-specific, so the defaults have none. Example:
   #   sad: {speed: 0.88, pause_ms: 250, gain: 0.95, voices: {af_nicole: 1.0}, mix: 0.4}
+
+# Qwen3-TTS (engine "qwen") ignores the speed/gain/voice values above and is directed with a
+# sentence per line instead. Pauses (pause_ms, paragraph_pause_ms, scene_break_ms) still apply.
+# A span's direction is "<degree><style>." for dialogue ("Very angry, sharp and forceful.") and
+# "<narration_prefix><style>." for narration, scaled by intensity (narration by
+# narration_intensity too); below min_intensity, or for neutral, the plain line is used.
+qwen:
+  narration: "Calm, even audiobook narration."
+  dialogue: "Natural, conversational delivery."
+  narration_prefix: "Audiobook narration, "
+  min_intensity: 0.2
+  styles:
+    happy: "warm and cheerful, a smile in the voice"
+    sad: "sad and subdued, voice heavy"
+    angry: "angry, sharp and forceful"
+    fearful: "fearful, voice trembling and breathless"
+    tense: "tense and urgent, low and controlled"
+    tender: "tender and gentle, soft warmth"
+    excited: "excited, bright and energetic"
+    somber: "somber and grave, slow and low"
+    whisper: "whispered, hushed and quiet"

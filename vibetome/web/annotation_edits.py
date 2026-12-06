@@ -17,8 +17,8 @@ import copy
 from collections import Counter
 from pathlib import Path
 
-from audiblez import annotations as ann, segmenter as seg
-from audiblez.web import edits
+from vibetome import annotations as ann, segmenter as seg
+from vibetome.web import edits
 
 LONG_PAUSE_MS = 300
 
@@ -78,8 +78,8 @@ def paragraph_view(store, number, p):
         flags.append('the LLM failed on this paragraph; neutral was used')
     out = []
     for s, seg_span in zip(spans, p.spans):
-        item = dict(s, start=seg_span.start, end=seg_span.end, flags=[])
-        if s['type'] == 'dialogue' and not s['speaker']:
+        item = dict(s, start=seg_span.start, end=seg_span.end, flags=[], quoted_term=seg_span.quoted_term)
+        if s['type'] == 'dialogue' and not s['speaker'] and not s.get('as_narration'):
             item['flags'].append('no speaker')
         out.append(item)
     return {'para': p.index, 'state': state, 'status': entry.get('status'), 'spans': out,
@@ -92,7 +92,8 @@ def book_speakers(store, limit=300):
         for ch in store.data.get('chapters', {}).values():
             for para in ch.get('paragraphs', {}).values():
                 for s in para.get('spans') or []:
-                    if isinstance(s, dict) and s.get('type') == 'dialogue' and isinstance(s.get('speaker'), str):
+                    if isinstance(s, dict) and s.get('type') == 'dialogue' and isinstance(s.get('speaker'), str) \
+                            and not s.get('as_narration'):
                         counts[s['speaker']] += 1
     return [name for name, _ in counts.most_common(limit)]
 
@@ -115,7 +116,8 @@ def chapter_view(job_dir, chapter):
 
 
 def update_span(job_dir, chapter, block, span_index, fields):
-    """Hand-edit one span. fields may hold emotion, intensity, pause_after_ms, speaker."""
+    """Hand-edit one span. fields may hold emotion, intensity, pause_after_ms, speaker, and
+    as_narration (dialogue only: the quotes mark a term inside the narration, not speech)."""
     store = open_store(job_dir)
     if store is None:
         raise ValueError('This book has no annotations yet')
@@ -131,10 +133,14 @@ def update_span(job_dir, chapter, block, span_index, fields):
         spans = ann.fallback_spans(p.spans)  # repairing an invalid hand edit
     if not 0 <= span_index < len(spans):
         raise ValueError(f'Span {span_index} does not exist')
-    allowed = {'emotion', 'intensity', 'pause_after_ms', 'speaker'}
+    allowed = {'emotion', 'intensity', 'pause_after_ms', 'speaker', 'as_narration'}
     unknown = set(fields) - allowed
     if unknown:
         raise ValueError(f'Unknown fields: {", ".join(sorted(unknown))}')
+    if 'as_narration' in fields and p.spans[span_index].type != 'dialogue':
+        raise ValueError('Only quoted text can be marked as narration')
+    if fields.get('speaker') and spans[span_index].get('as_narration') and 'as_narration' not in fields:
+        fields = dict(fields, as_narration=False)  # naming a speaker makes it speech again
     spans[span_index].update(fields)
     try:
         spans = ann.validate_spans({'spans': spans}, p.spans)

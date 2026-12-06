@@ -1,9 +1,10 @@
 [project]
-name = "audiblez"
-version = "0.4.9"
-description = "Generate audiobooks from e-books (epub to wav/m4b)"
+name = "vibetome"
+version = "0.1.0"
+description = "Vibe-coded e-book to audiobook + read-along EPUB generator (Kokoro or Qwen3-TTS), based on audiblez"
 authors = [
-    { name = "Claudio Santini", email = "hireclaudio@gmail.com" }
+    { name = "VibeTome contributors" },
+    { name = "Claudio Santini (original audiblez)", email = "hireclaudio@gmail.com" },
 ]
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
@@ -27,6 +28,11 @@ web = [
     "uvicorn[standard] (>=0.30,<1.0)",
     "python-multipart (>=0.0.9)",
 ]
+# Qwen3-TTS engine (--engine qwen). Install torchaudio from the same index as torch.
+qwen = [
+    "qwen-tts (==0.1.1)",
+    "torchaudio",
+]
 
 [tool.poetry]
 exclude = [
@@ -43,15 +49,14 @@ requires = ["poetry-core>=2.0.0,<3.0.0"]
 build-backend = "poetry.core.masonry.api"
 
 [project.urls]
-Homepage = "https://claudio.uk/posts/epub-to-audiobook.html"
-Documentation = "https://github.com/santinic/audiblez"
-Repository = "https://github.com/santinic/audiblez"
-Issues = "https://github.com/santinic/audiblez/issues"
+Homepage = "https://github.com/bigonionbots/audiblez"
+Repository = "https://github.com/bigonionbots/audiblez"
+Issues = "https://github.com/bigonionbots/audiblez/issues"
+"Based on (audiblez)" = "https://github.com/santinic/audiblez"
 
 [project.scripts]
-audiblez = "audiblez.cli:cli_main"
-audiblez-ui = "audiblez.ui:main"
-audiblez-web = "audiblez.web.app:main"
+vibetome = "vibetome.cli:cli_main"
+vibetome-web = "vibetome.web.app:main"
 
 [tool.poetry.group.dev.dependencies]
 deptry = "^0.23.0"

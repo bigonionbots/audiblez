@@ -1,4 +1,4 @@
-"""Section text viewing/editing in the web UI (audiblez/web/edits.py and JobStore).
+"""Section text viewing/editing in the web UI (vibetome/web/edits.py and JobStore).
 No TTS model needed. Run from test/: python -m unittest test_text_edits"""
 import json
 import sys
@@ -9,9 +9,9 @@ from pathlib import Path
 
 from ebooklib import epub
 
-from audiblez import annotations as ann, core, readalong as ra, segmenter as seg
-from audiblez.web import edits
-from audiblez.web.jobs import JobStore
+from vibetome import annotations as ann, core, readalong as ra, segmenter as seg
+from vibetome.web import edits
+from vibetome.web.jobs import JobStore
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 sys.path.insert(0, str(FIXTURES))
@@ -114,6 +114,28 @@ class JobStoreEditsTest(unittest.TestCase):
         self.store.get(jid)['state'] = 'running'
         with self.assertRaises(ValueError):
             self.store.set_chapter_edits(jid, idx, {1: 'x'})
+
+
+class FreeSpaceTest(unittest.TestCase):
+    def test_free_space_keeps_final_outputs(self):
+        tmp = Path(tempfile.mkdtemp())
+        store = JobStore(tmp / 'data', ['cpu'], 'cpu', keep_wavs=True)
+        job = store.create_from_upload('story.epub', build(FIXTURES / 'emotion_story', tmp / 's.epub').read_bytes())
+        out = store.dir(job['id']) / 'out'
+        out.mkdir()
+        cache = ['book_chapter_1_af_heart_c1.xhtml.wav', 'book_chapter_1_af_heart_c1.xhtml.emo.wav',
+                 'book_chapter_1_af_heart_c1.xhtml.timing.json', 'book_chapter_1_af_heart_c1.xhtml.emo.fingerprint']
+        keep = ['book.m4b', 'book_readalong.epub', 'book.annotations.json']
+        for n in cache + keep:
+            (out / n).write_bytes(b'x' * 10)
+        self.assertEqual(store.cache_size(job['id']), 40)
+        store.get(job['id'])['state'] = 'running'
+        with self.assertRaises(ValueError):
+            store.free_space(job['id'])
+        store.get(job['id'])['state'] = 'done'
+        self.assertEqual(store.free_space(job['id']), 40)
+        self.assertEqual(sorted(f.name for f in out.iterdir()), sorted(keep))
+        self.assertEqual(store.cache_size(job['id']), 0)
 
 
 class AnnotationRelocationTest(unittest.TestCase):

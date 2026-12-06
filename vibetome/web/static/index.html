@@ -3,13 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Audiblez</title>
+  <title>VibeTome</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎧</text></svg>">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header class="topbar">
-  <div class="brand"><span class="logo">🎧</span> Audiblez <span class="sub">e-book → audiobook</span></div>
+  <div class="brand"><span class="logo">🎧</span> VibeTome <span class="sub">e-book → audiobook · <a href="https://github.com/bigonionbots/audiblez#credits" target="_blank" rel="noopener" title="Vibe-coded with an AI assistant; built on audiblez, with ideas from Alexandria">vibe-coded</a></span></div>
   <div id="device" class="device-badge" title="Synthesis device">…</div>
 </header>
 
@@ -30,7 +30,7 @@
     <section class="empty-state" id="empty-state">
       <div class="empty-icon">📚</div>
       <h1>Turn an e-book into an audiobook</h1>
-      <p class="muted">Upload an .epub, choose a voice and the chapters to read, and Audiblez generates an
+      <p class="muted">Upload an .epub, choose a voice and the chapters to read, and VibeTome generates an
         <code>.m4b</code> audiobook with chapter markers and the book's cover.
         Jobs run in the background on the server, so you can close this tab and come back later.</p>
     </section>
@@ -109,6 +109,10 @@
       </div>
     </div>
     <audio controls preload="none" class="player"></audio>
+    <div class="cache-row muted small" hidden>
+      <span class="cache-info"></span>
+      <button class="btn ghost small" data-act="free-space">Free up space</button>
+    </div>
   </div>
 
   <div class="card error-card" data-part="error">
@@ -123,12 +127,20 @@
     </div>
     <div class="settings-body">
       <div class="grid2">
-        <label class="field">
+        <label class="field engine-field">
+          <span>Voice engine</span>
+          <select data-field="engine">
+            <option value="kokoro">Kokoro: fast, one voice</option>
+            <option value="qwen">Qwen3-TTS: natural, a voice per character (slow)</option>
+          </select>
+          <small class="muted engine-hint"></small>
+        </label>
+        <label class="field" data-kokoro>
           <span>Voice</span>
           <select data-field="voice"></select>
           <small class="muted">The first letter of the voice sets the language: <code>a</code> US English, <code>b</code> UK English, and so on.</small>
         </label>
-        <label class="field">
+        <label class="field" data-kokoro>
           <span>Speed <output data-field="speed-out">1.00×</output></span>
           <input type="range" min="0.5" max="2" step="0.05" value="1" data-field="speed">
           <div class="range-labels muted small"><span>0.5×</span><span>1×</span><span>2×</span></div>
@@ -176,7 +188,32 @@
           </div>
         </div>
       </fieldset>
-      <div class="field">
+      <fieldset class="cast-box" data-part="cast" hidden>
+        <legend>Voices <span class="muted small">(Qwen3-TTS)</span></legend>
+        <p class="muted small">Each line is read in its character's voice, with a spoken direction made from its
+          emotion annotation (wording under <code>qwen:</code> in <code class="emotion-map-path">emotion_map.yaml</code>).
+          Changing a voice re-voices only the chapters where that character speaks.</p>
+        <div class="grid2">
+          <div class="field">
+            <span>Narrator</span>
+            <div class="voice-pick"><select data-cast="narrator"></select>
+              <button type="button" class="btn ghost small" data-act="cast-preview" data-role="narrator" title="Preview">▶</button></div>
+          </div>
+          <div class="field">
+            <span>Other characters</span>
+            <div class="voice-pick"><select data-cast="dialogue"></select>
+              <button type="button" class="btn ghost small" data-act="cast-preview" data-role="dialogue" title="Preview">▶</button></div>
+            <small class="muted">Anyone without a voice of their own below.</small>
+          </div>
+        </div>
+        <div class="cast-characters"></div>
+        <div class="cast-tools">
+          <span class="muted small cast-hint"></span>
+          <button type="button" class="btn ghost small" data-act="cast-suggest" title="Ask the LLM for each character's gender and age, group names of the same character, and pick voices">✨ Pick voices for uncast characters</button>
+        </div>
+        <audio class="cast-audio" hidden></audio>
+      </fieldset>
+      <div class="field" data-kokoro>
         <span>Voice preview</span>
         <div class="preview-row">
           <textarea data-field="preview-text" rows="2" maxlength="600"></textarea>

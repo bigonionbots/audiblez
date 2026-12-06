@@ -1,12 +1,12 @@
-"""FastAPI web front end for audiblez.
+"""FastAPI web front end for VibeTome.
 
-Run with `audiblez-web` (see main() below) or `uvicorn audiblez.web.app:app`.
+Run with `vibetome-web` (see main() below) or `uvicorn vibetome.web.app:app`.
 Configuration via environment variables:
-    AUDIBLEZ_DATA_DIR    where uploads, jobs and outputs are stored (default ./audiblez-data)
-    AUDIBLEZ_DEVICE      default device for new jobs: 'auto' (first GPU, else CPU), 'cuda:N' or 'cpu'.
+    VIBETOME_DATA_DIR    where uploads, jobs and outputs are stored (default ./vibetome-data)
+    VIBETOME_DEVICE      default device for new jobs: 'auto' (first GPU, else CPU), 'cuda:N' or 'cpu'.
                          'cpu' also hides the GPUs entirely. Each job can pick its own device in the UI.
-    AUDIBLEZ_KEEP_WAVS   '1' keeps per-chapter wavs after the .m4b is built (default: delete them)
-    AUDIBLEZ_MAX_UPLOAD_MB  upload size limit (default 200)
+    VIBETOME_KEEP_WAVS   '1' keeps per-chapter wavs after the .m4b is built (default: delete them)
+    VIBETOME_MAX_UPLOAD_MB  upload size limit (default 200)
     OLLAMA_URL / OLLAMA_MODEL  defaults for the optional emotion annotation pass
 The emotion map used for annotated books is DATA_DIR/emotion_map.yaml (created from the
 packaged defaults on first start, so it can be edited).
@@ -20,7 +20,7 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-if os.environ.get('AUDIBLEZ_DEVICE', 'auto').lower() == 'cpu':
+if os.environ.get('VIBETOME_DEVICE', 'auto').lower() == 'cpu':
     os.environ['CUDA_VISIBLE_DEVICES'] = ''  # must happen before torch is imported
 
 from fastapi import FastAPI, HTTPException, UploadFile, File
@@ -30,13 +30,13 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from audiblez.voices import voices, flags, flags_win
-from audiblez.web.jobs import JobStore
+from vibetome.voices import voices, flags, flags_win
+from vibetome.web.jobs import JobStore
 
 STATIC_DIR = Path(__file__).parent / 'static'
-DATA_DIR = Path(os.environ.get('AUDIBLEZ_DATA_DIR', './audiblez-data')).resolve()
-KEEP_WAVS = os.environ.get('AUDIBLEZ_KEEP_WAVS', '0') == '1'
-MAX_UPLOAD = int(os.environ.get('AUDIBLEZ_MAX_UPLOAD_MB', '200')) * 1024 * 1024
+DATA_DIR = Path(os.environ.get('VIBETOME_DATA_DIR', './vibetome-data')).resolve()
+KEEP_WAVS = os.environ.get('VIBETOME_KEEP_WAVS', '0') == '1'
+MAX_UPLOAD = int(os.environ.get('VIBETOME_MAX_UPLOAD_MB', '200')) * 1024 * 1024
 ALL_VOICES = {v for vs in voices.values() for v in vs}
 EMOTION_MAP = DATA_DIR / 'emotion_map.yaml'
 
@@ -53,13 +53,13 @@ def _detect_devices():
         found.append({'id': f'cuda:{i}', 'kind': 'cuda', 'name': props.name,
                       'memory_gb': round(props.total_memory / 1024 ** 3, 1)})
     found.append({'id': 'cpu', 'kind': 'cpu', 'name': 'CPU', 'memory_gb': None})
-    wanted = os.environ.get('AUDIBLEZ_DEVICE', 'auto').lower()
+    wanted = os.environ.get('VIBETOME_DEVICE', 'auto').lower()
     if wanted == 'cuda':
         wanted = 'cuda:0'
     ids = [d['id'] for d in found]
     if wanted not in ids:
         if wanted != 'auto':
-            print(f'audiblez-web: AUDIBLEZ_DEVICE={wanted} not available, using auto')
+            print(f'vibetome-web: VIBETOME_DEVICE={wanted} not available, using auto')
         wanted = ids[0]  # first GPU, or CPU if there is none
     return found, wanted
 
@@ -72,26 +72,26 @@ def _device_name(device_id):
 @asynccontextmanager
 async def lifespan(_app):
     global store, devices, default_device
-    import audiblez.core as core
+    import vibetome.core as core
     devices, default_device = _detect_devices()
     for d in devices:
-        print(f"audiblez-web: device {d['id']}: {d['name']}" + (f" ({d['memory_gb']} GB)" if d['memory_gb'] else ''))
-    print(f'audiblez-web: default device {default_device}, data in {DATA_DIR}')
+        print(f"vibetome-web: device {d['id']}: {d['name']}" + (f" ({d['memory_gb']} GB)" if d['memory_gb'] else ''))
+    print(f'vibetome-web: default device {default_device}, data in {DATA_DIR}')
     core.load_spacy()
     core.set_espeak_library()
     if not EMOTION_MAP.exists():
         import shutil
-        from audiblez.emotion import DEFAULT_MAP_PATH
+        from vibetome.emotion import DEFAULT_MAP_PATH
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(DEFAULT_MAP_PATH, EMOTION_MAP)
-        print(f'audiblez-web: wrote editable emotion map to {EMOTION_MAP}')
+        print(f'vibetome-web: wrote editable emotion map to {EMOTION_MAP}')
     store = JobStore(DATA_DIR, [d['id'] for d in devices], default_device, keep_wavs=KEEP_WAVS,
                      emotion_map=EMOTION_MAP)
     store.start_workers()
     yield
 
 
-app = FastAPI(title='Audiblez', lifespan=lifespan)
+app = FastAPI(title='VibeTome', lifespan=lifespan)
 
 
 def _job_or_404(job_id):
@@ -112,6 +112,7 @@ def _extras(job):
     return {
         'device_name': _device_name(job.get('device')),
         'queue_position': store.queue_position(job) if job['state'] == 'queued' else None,
+        'cache_bytes': store.cache_size(job['id']),
     }
 
 
@@ -131,13 +132,25 @@ def info():
         'ollama': {'url': os.environ.get('OLLAMA_URL') or 'http://localhost:11434',
                    'model': os.environ.get('OLLAMA_MODEL') or 'qwen2.5:7b-instruct'},
         'emotion_map': str(EMOTION_MAP),
+        'engines': _engines(),
+    }
+
+
+def _engines():
+    from vibetome import tts_qwen
+    return {
+        'kokoro': {'available': True, 'label': 'Kokoro', 'speed': 'fast'},
+        'qwen': {'available': tts_qwen.is_available(), 'label': 'Qwen3-TTS', 'speed': 'about 1x real time',
+                 'model': os.environ.get('VIBETOME_QWEN_MODEL') or tts_qwen.DEFAULT_MODEL,
+                 'presets': [dict(p, id=k) for k, p in tts_qwen.PRESETS.items()],
+                 'default_narrator': tts_qwen.DEFAULT_NARRATOR, 'default_dialogue': tts_qwen.DEFAULT_DIALOGUE},
     }
 
 
 @app.get('/api/ollama/models')
 def ollama_models(url: str | None = None):
     """Models installed on an Ollama server, for the model picker."""
-    from audiblez.llm_ollama import OllamaEngine, LLMError
+    from vibetome.llm_ollama import OllamaEngine, LLMError
     if url and not re.match(r'^https?://[^\s/]+(:\d+)?/?$', url):
         raise HTTPException(400, 'URL must look like http://host:11434')
     try:
@@ -180,6 +193,7 @@ class StartRequest(BaseModel):
     annotate_only: bool = False
     ollama_url: str | None = Field(None, max_length=300)
     ollama_model: str | None = Field(None, max_length=200)
+    engine: Literal['kokoro', 'qwen'] = 'kokoro'
 
 
 @app.post('/api/jobs/{job_id}/start')
@@ -187,11 +201,14 @@ def start_job(job_id: str, req: StartRequest):
     _job_or_404(job_id)
     if req.voice not in ALL_VOICES:
         raise HTTPException(400, f'Unknown voice {req.voice}')
+    if req.engine == 'qwen' and not _engines()['qwen']['available']:
+        raise HTTPException(400, 'The Qwen3-TTS engine is not installed in this image')
     try:
         job = store.start(job_id, req.voice, req.speed, req.chapters, req.device,
                           None if req.readalong == 'off' else req.readalong,
                           annotation={'annotate': req.annotate, 'annotate_only': req.annotate_only,
-                                      'ollama_url': req.ollama_url, 'ollama_model': req.ollama_model})
+                                      'ollama_url': req.ollama_url, 'ollama_model': req.ollama_model},
+                          engine=req.engine)
         return job | _extras(job)
     except ValueError as e:
         raise HTTPException(409, str(e))
@@ -202,6 +219,18 @@ def cancel_job(job_id: str):
     _job_or_404(job_id)
     job = store.cancel(job_id)
     return job | _extras(job)
+
+
+@app.post('/api/jobs/{job_id}/free-space')
+def free_space(job_id: str):
+    """Delete a book's per-chapter audio (kept so re-runs only redo changed chapters)."""
+    _job_or_404(job_id)
+    try:
+        freed = store.free_space(job_id)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    job = store.get(job_id)
+    return job | _extras(job) | {'freed_bytes': freed}
 
 
 @app.delete('/api/jobs/{job_id}')
@@ -289,7 +318,7 @@ def get_chapter_annotations(job_id: str, chapter_index: int):
 
 
 def _annotation_action(job_id, chapter_index, action, block, **kw):
-    from audiblez.llm_ollama import LLMError
+    from vibetome.llm_ollama import LLMError
     _job_or_404(job_id)
     try:
         return store.edit_annotation(job_id, chapter_index, action, block, **kw)
@@ -308,6 +337,7 @@ class SpanEdit(BaseModel):
     pause_after_ms: int | None = None
     speaker: str | None = None
     clear_speaker: bool = False   # set the speaker to null
+    as_narration: bool | None = None  # quoted text that is part of the narration, not speech
 
 
 @app.put('/api/jobs/{job_id}/chapters/{chapter_index}/annotations/{block}')
@@ -342,7 +372,7 @@ def get_annotations(job_id: str):
 async def put_annotations(job_id: str, file: UploadFile = File(...)):
     """Replace the sidecar with a hand-edited copy. The next run uses it; paragraphs whose
     text no longer matches are re-annotated, invalid entries fall back to neutral."""
-    from audiblez.annotations import FORMAT
+    from vibetome.annotations import FORMAT, LEGACY_FORMATS
     job = _job_or_404(job_id)
     if job['state'] in ('queued', 'running'):
         raise HTTPException(409, 'Wait for the job to finish (or cancel it) before uploading annotations')
@@ -351,8 +381,8 @@ async def put_annotations(job_id: str, file: UploadFile = File(...)):
         parsed = json.loads(data)
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
         raise HTTPException(400, f'Not valid JSON: {e}')
-    if not isinstance(parsed, dict) or parsed.get('format') != FORMAT or not isinstance(parsed.get('chapters'), dict):
-        raise HTTPException(400, 'This is not an audiblez annotations file')
+    if not isinstance(parsed, dict) or parsed.get('format') not in (FORMAT, *LEGACY_FORMATS) or not isinstance(parsed.get('chapters'), dict):
+        raise HTTPException(400, 'This is not a VibeTome annotations file')
     path = store.dir(job_id) / 'out' / 'book.annotations.json'
     path.parent.mkdir(exist_ok=True)
     path.write_bytes(data)
@@ -386,6 +416,84 @@ _pipelines = {}
 _preview_lock = threading.Lock()
 
 
+# ---------- Qwen3-TTS cast ----------
+
+class CastEdit(BaseModel):
+    narrator: str | None = None
+    dialogue: str | None = None
+    voices: dict[str, str | None] | None = None  # character key -> preset (None: pick automatically)
+
+
+class CastSuggest(BaseModel):
+    redo_auto: bool = False
+    ollama_url: str | None = Field(None, max_length=300)
+    ollama_model: str | None = Field(None, max_length=200)
+
+
+def _cast_action(job_id, action, **kw):
+    _job_or_404(job_id)
+    from vibetome.llm_ollama import LLMError
+    try:
+        return store.cast(job_id, action, **kw)
+    except ValueError as e:
+        raise HTTPException(409 if 'Wait for' in str(e) else 400, str(e))
+    except LLMError as e:
+        raise HTTPException(502, str(e))
+
+
+@app.get('/api/jobs/{job_id}/cast')
+def get_cast(job_id: str):
+    return _cast_action(job_id, 'view')
+
+
+@app.put('/api/jobs/{job_id}/cast')
+def put_cast(job_id: str, req: CastEdit):
+    return _cast_action(job_id, 'save', narrator=req.narrator, dialogue=req.dialogue, voices=req.voices)
+
+
+@app.post('/api/jobs/{job_id}/cast/suggest')
+def suggest_cast(job_id: str, req: CastSuggest):
+    return _cast_action(job_id, 'suggest', redo_auto=req.redo_auto, ollama_url=req.ollama_url,
+                        ollama_model=req.ollama_model)
+
+
+class QwenPreviewRequest(BaseModel):
+    voice: str
+    text: str = Field(..., min_length=1, max_length=400)
+    emotion: str | None = None
+    device: str | None = None
+
+
+@app.post('/api/qwen/preview')
+def qwen_preview(req: QwenPreviewRequest):
+    """A Qwen3-TTS sample, cached on disk (the first one also loads the model, which takes a while)."""
+    import hashlib
+    from vibetome import emotion, tts_qwen
+    if not _engines()['qwen']['available']:
+        raise HTTPException(400, 'The Qwen3-TTS engine is not installed in this image')
+    try:
+        voice = tts_qwen.check_voice(req.voice, allow_narrator=False)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    device = req.device or default_device
+    if device not in {d['id'] for d in devices}:
+        raise HTTPException(400, f'Unknown device {device}')
+    emap = emotion.EmotionMap.load(EMOTION_MAP if EMOTION_MAP.exists() else None)
+    span = {'type': 'dialogue', 'emotion': req.emotion or 'neutral', 'intensity': 0.7}
+    direction = tts_qwen.instruct(span, emap)
+    model = os.environ.get('VIBETOME_QWEN_MODEL') or tts_qwen.DEFAULT_MODEL
+    key = hashlib.sha1(json.dumps([model, voice, req.text, direction]).encode()).hexdigest()[:20]
+    cache = DATA_DIR / 'previews' / f'qwen-{key}.wav'
+    if not cache.exists():
+        import numpy as np
+        import soundfile
+        tts = tts_qwen.shared_tts(device)
+        audio = tts.generate([(req.text, voice, direction)])[0]
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        soundfile.write(cache, np.asarray(audio), tts.sample_rate, format='WAV')
+    return FileResponse(cache, media_type='audio/wav')
+
+
 @app.post('/api/preview')
 def preview(req: PreviewRequest):
     """Synthesize a short sample. Runs in FastAPI's threadpool, alongside the job workers."""
@@ -397,7 +505,7 @@ def preview(req: PreviewRequest):
     import numpy as np
     import soundfile
     from kokoro import KPipeline
-    import audiblez.core as core
+    import vibetome.core as core
     with _preview_lock:
         key = (req.voice[0], device)
         if key not in _pipelines:
@@ -415,9 +523,9 @@ app.mount('/', StaticFiles(directory=STATIC_DIR, html=True), name='static')
 
 def main():
     import uvicorn
-    parser = argparse.ArgumentParser(description='Audiblez web UI')
-    parser.add_argument('--host', default=os.environ.get('AUDIBLEZ_HOST', '127.0.0.1'))
-    parser.add_argument('--port', type=int, default=int(os.environ.get('AUDIBLEZ_PORT', '8000')))
+    parser = argparse.ArgumentParser(description='VibeTome web UI')
+    parser.add_argument('--host', default=os.environ.get('VIBETOME_HOST', '127.0.0.1'))
+    parser.add_argument('--port', type=int, default=int(os.environ.get('VIBETOME_PORT', '8000')))
     args = parser.parse_args()
     uvicorn.run(app, host=args.host, port=args.port)
 

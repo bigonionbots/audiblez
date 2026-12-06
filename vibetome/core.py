@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# audiblez - A program to convert e-books into audiobooks using
-# Kokoro-82M model for high-quality text-to-speech synthesis.
-# by Claudio Santini 2025 - https://claudio.uk
+# VibeTome - e-books into audiobooks with Kokoro-82M or Qwen3-TTS.
+# Based on audiblez by Claudio Santini 2025 - https://claudio.uk - https://github.com/santinic/audiblez
 import os
 import sys
 import traceback
@@ -73,7 +72,8 @@ def set_espeak_library():
 def main(file_path, voice, pick_manually, speed, output_folder='.',
          max_chapters=None, max_sentences=None, selected_chapters=None, post_event=None, device=None, readalong=None,
          annotate=False, annotate_only=False, ollama_url=None, ollama_model=None, emotion_map=None,
-         annotations_path=None, llm_engine=None, chapter_numbers=None):
+         annotations_path=None, llm_engine=None, chapter_numbers=None, engine='kokoro', qwen_model=None,
+         cast_path=None):
     """readalong: None, or 'word' / 'sentence' / 'paragraph' to also write <book>_readalong.epub
     (EPUB 3 Media Overlays) with that highlighting granularity. Word timings exist only for
     English voices; other languages fall back to sentence highlighting.
@@ -84,7 +84,17 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
     folder (or annotations_path). annotate_only: write that file and stop, without audio.
     emotion_map: path to a YAML/JSON emotion map (defaults: emotion_map.default.yaml).
     llm_engine: an engine object to use instead of Ollama (see llm_ollama.py).
-    chapter_numbers: 1-based numbers from the chapter table, to select chapters directly."""
+    chapter_numbers: 1-based numbers from the chapter table, to select chapters directly.
+
+    engine: 'kokoro' (fast; `voice` and `speed` apply) or 'qwen' (Qwen3-TTS: natural, directed
+    voices at about 1x real time; see tts_qwen.py). With 'qwen' each span is spoken by its
+    character's voice from the cast (<book>.cast.json, or cast_path) with a direction made from
+    its annotation; without annotations everything is read by the narrator, neutrally. Speakers
+    missing from the cast are given voices automatically (by the LLM, when annotating).
+    qwen_model: Hugging Face id of the CustomVoice model (default tts_qwen.DEFAULT_MODEL)."""
+    if engine not in ('kokoro', 'qwen'):
+        raise ValueError(f"engine must be 'kokoro' or 'qwen', not {engine!r}")
+    qwen = engine == 'qwen'
     if post_event: post_event('CORE_STARTED')
     load_spacy()
     if output_folder != '.':
@@ -98,6 +108,8 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
     title = meta_title[0][0] if meta_title else ''
     meta_creator = book.get_metadata('DC', 'creator')
     creator = meta_creator[0][0] if meta_creator else ''
+    meta_language = book.get_metadata('DC', 'language')
+    language = meta_language[0][0] if meta_language else 'en'
 
     cover_maybe = find_cover(book)
     cover_image = cover_maybe.get_content() if cover_maybe else b""
@@ -119,7 +131,7 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
     print_selected_chapters(document_chapters, selected_chapters)
 
     if readalong:
-        from audiblez import readalong as ra
+        from vibetome import readalong as ra
         if readalong not in ra.GRANULARITIES:
             raise ValueError(f'readalong must be one of {ra.GRANULARITIES}')
         # Speak the text exactly as the read-along extractor sees it, so timings map back to the XHTML.
@@ -130,7 +142,7 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
 
     annotate = annotate or annotate_only
     if annotate:
-        from audiblez import annotations as ann, emotion
+        from vibetome import annotations as ann, emotion
         emap = emotion.EmotionMap.load(emotion_map)  # validate the config before the long LLM pass
         store = run_annotation_pass(file_path, title, creator, selected_chapters, output_folder, annotations_path,
                                     llm_engine, ollama_url, ollama_model, post_event)
@@ -138,6 +150,14 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
             print(f'Annotations written to {store.path} (annotate-only: no audio generated)')
             if post_event: post_event('CORE_FINISHED')
             return
+    if qwen:
+        from vibetome import annotations as ann, emotion, tts_qwen
+        emap = emotion.EmotionMap.load(emotion_map)
+        if not annotate:
+            store = None
+            segment_chapters(file_path, selected_chapters)
+        cast_file = Path(cast_path) if cast_path else tts_qwen.cast_path(output_folder, Path(file_path).stem)
+        cast = prepare_cast(cast_file, store, llm_engine if annotate else None, ollama_url, ollama_model, annotate)
     texts = [c.extracted_text for c in selected_chapters]
 
     has_ffmpeg = shutil.which('ffmpeg') is not None
@@ -147,16 +167,23 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
     stats = SimpleNamespace(
         total_chars=sum(map(len, texts)),
         processed_chars=0,
-        chars_per_sec=500 if torch.cuda.is_available() else 50)
+        chars_per_sec=(tts_qwen.CHARS_PER_SEC if qwen else 500) if torch.cuda.is_available() else (2 if qwen else 50))
     print('Started at:', time.strftime('%H:%M:%S'))
     print(f'Total characters: {stats.total_chars:,}')
     print('Total words:', len(' '.join(texts).split()))
     eta = strfdelta((stats.total_chars - stats.processed_chars) / stats.chars_per_sec)
     print(f'Estimated time remaining (assuming {stats.chars_per_sec} chars/sec): {eta}')
     set_espeak_library()
-    # device: None = auto (CUDA if available), or e.g. 'cpu', 'cuda', 'cuda:1'
-    pipeline = KPipeline(lang_code=voice[0], repo_id='hexgrad/Kokoro-82M', device=device)  # a for american or b for british etc.
-    if annotate:
+    aligner = None
+    if qwen:
+        print(f'Loading Qwen3-TTS ({qwen_model or tts_qwen.DEFAULT_MODEL}) on {device or "the default device"}...')
+        tts = tts_qwen.shared_tts(device, qwen_model, tts_qwen.language_for(language))
+        if readalong:
+            aligner = load_aligner(device)
+    else:
+        # device: None = auto (CUDA if available), or e.g. 'cpu', 'cuda', 'cuda:1'
+        pipeline = KPipeline(lang_code=voice[0], repo_id='hexgrad/Kokoro-82M', device=device)  # a for american or b for british etc.
+    if annotate and not qwen:
         blender = emotion.VoiceBlender(pipeline)
 
     chapter_wav_files = []
@@ -165,8 +192,24 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
         if max_chapters and i > max_chapters: break
         text = chapter.extracted_text
         xhtml_file_name = chapter.get_name().replace(' ', '_').replace('/', '_').replace('\\', '_')
-        chapter_wav_path = Path(output_folder) / filename.replace(extension, f'_chapter_{i}_{voice}_{xhtml_file_name}.wav')
-        if annotate:
+        wav_voice = f'qwen-{cast.narrator}' if qwen else voice
+        chapter_wav_path = Path(output_folder) / filename.replace(extension, f'_chapter_{i}_{wav_voice}_{xhtml_file_name}.wav')
+        intro = f'{title} – {creator}.\n\n' if i == 1 else ''
+        if qwen:
+            # Fingerprinted by the planned lines (text, voice, direction, pauses), so cast and
+            # annotation edits only re-voice the chapters they actually change.
+            chapter_wav_path = chapter_wav_path.with_name(chapter_wav_path.stem + '.qwen.wav')
+            fingerprint_path = chapter_wav_path.with_suffix('.fingerprint')
+            chapter_ann = ann.chapter_spans(store, chapter.chapter_index + 1, chapter.emo_paragraphs) if store else \
+                [ann.merge_narration(p, ann.fallback_spans(p.spans)) for p in chapter.emo_paragraphs]
+            units = tts_qwen.plan_chapter(emap, cast, chapter.emo_paragraphs, chapter_ann, intro_text=intro or None,
+                                          max_units=max_sentences)
+            fingerprint = tts_qwen.chapter_fingerprint(units, tts.model_id)
+            if chapter_wav_path.exists() and not (fingerprint_path.exists()
+                                                  and fingerprint_path.read_text() == fingerprint):
+                print(f'Text, annotations or cast changed for chapter {i}, regenerating')
+                chapter_wav_path.unlink()
+        elif annotate:
             # Separate name so plain and annotated runs never reuse each other's audio, plus a
             # fingerprint of the annotations, map, voice and speed so edits trigger regeneration.
             chapter_wav_path = chapter_wav_path.with_name(chapter_wav_path.stem + '.emo.wav')
@@ -193,10 +236,16 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
             if readalong:
                 readalong_chapters.pop()
             continue
-        intro = f'{title} – {creator}.\n\n' if i == 1 else ''
         start_time = time.time()
         if post_event: post_event('CORE_CHAPTER_STARTED', chapter_index=chapter.chapter_index)
-        if annotate:
+        if qwen:
+            timing = {'version': 1, 'digest': ra.blocks_digest(chapter.ra_blocks)} if readalong else None
+            audio_segments = tts_qwen.synthesize_chapter(
+                tts, units, chapter.emo_paragraphs, timing=timing, aligner=aligner,
+                on_progress=lambda n: advance_progress(stats, n, post_event))
+            voices = sorted({u['voice'] for u in units})
+            print(f'Chapter {i}: {len(units)} lines, voices: {", ".join(voices)}')
+        elif annotate:
             used = {}
             # With readalong, record timings too, in the same format readalong.synthesize_chapter uses.
             timing = {'version': 1, 'digest': ra.blocks_digest(chapter.ra_blocks)} if readalong else None
@@ -218,7 +267,7 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
             soundfile.write(chapter_wav_path, final_audio, sample_rate)
             if readalong:
                 ra.save_timing(timing_path, timing)
-            if annotate:
+            if annotate or qwen:
                 fingerprint_path.write_text(fingerprint)
             end_time = time.time()
             delta_seconds = end_time - start_time
@@ -252,23 +301,72 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
         if post_event: post_event('CORE_FINISHED')
 
 
-def run_annotation_pass(file_path, title, creator, selected_chapters, output_folder, annotations_path=None,
-                        llm_engine=None, ollama_url=None, ollama_model=None, post_event=None):
-    """Segment the selected chapters and annotate any paragraph not already in the sidecar.
-    Sets chapter.emo_paragraphs (and extracted_text, for stats) and returns the store."""
-    from audiblez import annotations as ann, segmenter, readalong as ra
+def segment_chapters(file_path, selected_chapters):
+    """Split each selected chapter into paragraphs and spans (segmenter). Sets
+    chapter.emo_paragraphs and extracted_text (for stats). Returns
+    [(chapter number, name, paragraphs)], numbered by the 1-based '#' of the chapter table."""
+    from vibetome import segmenter, readalong as ra
     chapters = []
     for c in selected_chapters:
         zip_path = ra.chapter_zip_path(file_path, c.file_name)
         c.emo_paragraphs = segmenter.paragraphs_from_xhtml(ra.read_zip_member(file_path, zip_path))
         c.extracted_text = '\n'.join(p.text for p in c.emo_paragraphs)
-        # Keyed by the 1-based '#' shown in the chapter table (and accepted by --chapters).
         chapters.append((c.chapter_index + 1, c.get_name(), c.emo_paragraphs))
+    return chapters
+
+
+def prepare_cast(cast_file, store, llm_engine=None, ollama_url=None, ollama_model=None, use_llm=False):
+    """Load the book's cast, give voices to annotated speakers it doesn't cover yet, save it."""
+    from vibetome import tts_qwen
+    cast = tts_qwen.load_cast(cast_file)
+    speakers = tts_qwen.book_speakers(store) if store else []
+    if any(not cast.has(n) for n, _, _ in speakers):
+        llm = llm_engine
+        if llm is None and use_llm:
+            from vibetome.llm_ollama import OllamaEngine
+            llm = OllamaEngine(url=ollama_url, model=ollama_model)
+        cast = tts_qwen.suggest_cast(cast, speakers, llm)
+    tts_qwen.save_cast(cast_file, cast)
+    print(f'Cast ({cast_file.name}): narrator {cast.narrator}, other characters {cast.dialogue}')
+    for names, entry in cast.speakers.items():
+        print(f'  {names}: {entry["voice"]} ({entry.get("source", "user")})')
+    return cast
+
+
+ALIGNER_MIN_FREE_GB = 2.5
+
+
+def load_aligner(device):
+    """The word aligner for Qwen read-along timings. It needs ~1.2 GB; when the GPU (already
+    holding Qwen3-TTS) has less than ALIGNER_MIN_FREE_GB free, it runs on the CPU instead, which
+    is slower (about a minute per chapter) but leaves generation the memory it needs."""
+    from vibetome.align import Aligner
+    if device != 'cpu' and torch.cuda.is_available():
+        try:
+            free = torch.cuda.mem_get_info(torch.device(device or 'cuda'))[0] / 2**30
+            if free < ALIGNER_MIN_FREE_GB:
+                print(f'Word aligner on the CPU: only {free:.1f} GB free on {device or "the GPU"}')
+                return Aligner('cpu')
+        except Exception:
+            pass
+    try:
+        return Aligner(device)
+    except Exception as e:
+        print(f'Word aligner could not load on {device} ({e}); using the CPU')
+        return Aligner('cpu')
+
+
+def run_annotation_pass(file_path, title, creator, selected_chapters, output_folder, annotations_path=None,
+                        llm_engine=None, ollama_url=None, ollama_model=None, post_event=None):
+    """Segment the selected chapters and annotate any paragraph not already in the sidecar.
+    Sets chapter.emo_paragraphs (and extracted_text, for stats) and returns the store."""
+    from vibetome import annotations as ann
+    chapters = segment_chapters(file_path, selected_chapters)
     path = Path(annotations_path) if annotations_path else \
         Path(output_folder) / (Path(file_path).stem + '.annotations.json')
     store = ann.AnnotationStore(path, book={'title': title, 'creator': creator, 'file': Path(file_path).name})
     if llm_engine is None:
-        from audiblez.llm_ollama import OllamaEngine
+        from vibetome.llm_ollama import OllamaEngine
         llm_engine = OllamaEngine(url=ollama_url, model=ollama_model)
     n_par = sum(len(ps) for _, _, ps in chapters)
     print(f'Emotion annotation: {len(chapters)} chapters, {n_par} paragraphs, sidecar {path}')

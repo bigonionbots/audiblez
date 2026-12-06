@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-    <dc:identifier id="bookid">urn:uuid:5b7e3c1a-audiblez-emotion-fixture</dc:identifier>
+    <dc:identifier id="bookid">urn:uuid:5b7e3c1a-vibetome-emotion-fixture</dc:identifier>
     <dc:title>The Lighthouse Keeper's Daughter</dc:title>
-    <dc:creator>Audiblez Test Fixture</dc:creator>
+    <dc:creator>VibeTome Test Fixture</dc:creator>
     <dc:language>en</dc:language>
     <meta property="dcterms:modified">2026-12-06T00:00:00Z</meta>
   </metadata>

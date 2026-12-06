@@ -1,16 +1,16 @@
 services:
-  audiblez:
+  vibetome:
     build: .
-    image: audiblez-web
-    container_name: audiblez
+    image: vibetome
+    container_name: vibetome
     ports:
       - "8300:8000"   # host:container
     volumes:
       - ./data:/data              # uploaded books, job state, generated .m4b files, emotion_map.yaml
     environment:
-      AUDIBLEZ_DEVICE: auto       # default device for new books: auto | cuda:0 | cuda:1 | cpu
-      AUDIBLEZ_KEEP_WAVS: "0"     # '1' keeps per-chapter .wav files after the .m4b is built
-      HF_HUB_OFFLINE: "1"         # model and voices are baked into the image
+      VIBETOME_DEVICE: auto       # default device for new books: auto | cuda:0 | cuda:1 | cpu
+      VIBETOME_KEEP_WAVS: "1"     # keep per-chapter audio so re-runs only redo changed chapters ("Free up space" in the UI deletes it)
+      HF_HUB_OFFLINE: "1"         # Kokoro, Qwen3-TTS and the word aligner are baked into the image
       OLLAMA_URL: http://ollama:11434        # emotion annotation pass (optional)
       OLLAMA_MODEL: qwen2.5:7b-instruct
     restart: unless-stopped
@@ -40,7 +40,8 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              device_ids: ["1"]   # RTX 3060 (12 GB); Kokoro needs ~1.5 GB, a 7B model ~5 GB
+              device_ids: ["1"]   # RTX 3060 (12 GB); a 7B model needs ~5 GB. Kokoro needs ~1.5 GB,
+                                  # Qwen3-TTS ~5 GB plus ~1.2 GB for the word aligner: run Qwen books on GPU 0
               capabilities: [gpu]
 
 volumes:

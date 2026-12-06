@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from audiblez.annotations import EMOTIONS
+from vibetome.annotations import EMOTIONS
 
 SAMPLE_RATE = 24000
 DEFAULT_MAP_PATH = Path(__file__).with_name('emotion_map.default.yaml')
@@ -112,7 +112,10 @@ class EmotionMap:
         return cls(data)
 
     def fingerprint(self):
-        return hashlib.sha1(json.dumps(self.raw, sort_keys=True, default=str).encode()).hexdigest()[:16]
+        # The 'qwen' section only affects the Qwen engine, whose fingerprint covers the actual
+        # directions (tts_qwen.chapter_fingerprint), so it must not re-voice Kokoro chapters.
+        raw = {k: v for k, v in self.raw.items() if k != 'qwen'}
+        return hashlib.sha1(json.dumps(raw, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
     def base_voice(self, span, default_voice):
         default = parse_voice_spec(default_voice)
@@ -217,7 +220,7 @@ def synthesize_chapter(pipeline, blender, emap, paragraphs, annotations, voice, 
     word ranges are positions in each block's raw XHTML text (via Paragraph.raw_map). Times
     include the inserted silences; build_epub makes clips contiguous, so a pause belongs to
     the clip before it. Word timings exist only for English voices."""
-    from audiblez import readalong as ra
+    from vibetome import readalong as ra
     nlp = ra._get_nlp()
     english = voice[0] in 'ab'
     audio = []

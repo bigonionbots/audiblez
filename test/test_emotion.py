@@ -9,10 +9,10 @@ from pathlib import Path
 
 import torch
 
-from audiblez import annotations as ann
-from audiblez import emotion
-from audiblez import segmenter as seg
-from audiblez.llm_ollama import LLMUnavailable
+from vibetome import annotations as ann
+from vibetome import emotion
+from vibetome import segmenter as seg
+from vibetome.llm_ollama import LLMUnavailable
 
 FIXTURE = Path(__file__).parent / 'fixtures' / 'emotion_story'
 
@@ -204,6 +204,70 @@ class ValidationTest(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # Voice blending and the emotion map
 # ---------------------------------------------------------------------------
+
+class QuotedTermTest(unittest.TestCase):
+    """Quotes around a term inside narration are not speech."""
+
+    def kinds(self, text):
+        return [(s.type, s.quoted_term, s.text) for s in seg.split_spans(text)]
+
+    def test_detected(self):
+        for text, term in [
+            ('The “treatments” were designed to convince her.', '“treatments”'),
+            ('This one had the number “13” painted in gold on it.', '“13”'),
+            ('He pounded on the head of the “Z”-shaped serpent.', '“Z”'),
+            ('Certainly not the ‘associated deliriums’—specifically, the dreams.', '‘associated deliriums’'),
+        ]:
+            terms = [t for kind, q, t in self.kinds(text) if q]
+            self.assertEqual(terms, [term], text)
+
+    def test_speech_is_not_a_term(self):
+        for text in ['“Stop!” she cried.', '“Yes,” he said, “of course.”', 'She called out. “Father?”',
+                     '“Treatments” sounded better than it was.',  # paragraph start: left as dialogue
+                     '“I will go on, and on, and on', '”and then she left,” he finished.']:
+            self.assertFalse(any(q for _, q, _ in self.kinds(text)), text)
+
+    def para(self, text):
+        return seg.paragraphs_from_text(text)[0]
+
+    def test_validate_and_merge(self):
+        p = self.para('The “treatments” were cruel. “Enough,” said Mara.')
+        self.assertEqual([s.type for s in p.spans], ['narration', 'dialogue', 'narration', 'dialogue', 'narration'])
+        llm = [{'index': k, 'type': s.type, 'speaker': 'Mara' if s.type == 'dialogue' else None,
+                'emotion': 'sad' if k == 0 else 'angry', 'intensity': 0.5, 'pause_after_ms': 100 * k}
+               for k, s in enumerate(p.spans)]
+        spans = ann.validate_spans({'spans': llm}, p.spans)
+        self.assertTrue(spans[1]['as_narration'])
+        self.assertIsNone(spans[1]['speaker'])
+        self.assertNotIn('as_narration', spans[3])  # real speech: the key is left out entirely
+        merged = ann.merge_narration(p, spans)
+        self.assertEqual([(m['type'], m['text']) for m in merged],
+                         [('narration', 'The “treatments” were cruel.'), ('dialogue', '“Enough,”'),
+                          ('narration', 'said Mara.')])
+        self.assertEqual((merged[0]['emotion'], merged[0]['pause_after_ms']), ('sad', 200))
+
+    def test_override_both_ways(self):
+        p = self.para('The “treatments” were cruel.')
+        base = [{'type': s.type, 'speaker': None, 'emotion': 'neutral', 'intensity': 0, 'pause_after_ms': 0}
+                for s in p.spans]
+        base[1]['as_narration'] = False  # the user says it is speech after all
+        spans = ann.validate_spans({'spans': base}, p.spans)
+        self.assertIs(spans[1]['as_narration'], False)
+        self.assertEqual(len(ann.merge_narration(p, spans)), 3)
+        q = self.para('She called it “home” in her letters, “Mother!” she cried.')
+        base = [{'type': s.type, 'speaker': None, 'emotion': 'neutral', 'intensity': 0, 'pause_after_ms': 0}
+                for s in q.spans]
+        base[3]['as_narration'] = True
+        spans = ann.validate_spans({'spans': base}, q.spans)
+        self.assertEqual([m['text'] for m in ann.merge_narration(q, spans)],
+                         ['She called it “home” in her letters, “Mother!” she cried.'])
+        with self.assertRaises(ann.AnnotationError):
+            ann.validate_spans({'spans': [dict(b, as_narration='yes') for b in base]}, q.spans)
+
+    def test_annotations_without_terms_are_unchanged(self):
+        p = self.para('“Stop!” she cried. The wind howled.')
+        self.assertTrue(all('as_narration' not in s for s in ann.fallback_spans(p.spans)))
+
 
 class FakePipeline:
     def __init__(self):
@@ -417,7 +481,7 @@ class EmotionReadalongTest(unittest.TestCase):
     """Emotion-annotated audio with read-along timings, end to end through build_epub."""
 
     def test_raw_map_points_back_into_block_text(self):
-        from audiblez import readalong as ra
+        from vibetome import readalong as ra
         raw_doc = (FIXTURE / 'OEBPS' / 'chapter_1.xhtml').read_bytes()
         _, blocks = ra.extract_blocks(raw_doc)
         ps = seg.paragraphs_from_xhtml(raw_doc)
@@ -433,7 +497,7 @@ class EmotionReadalongTest(unittest.TestCase):
     def test_timings_and_epub(self):
         import soundfile
         import sys
-        from audiblez import readalong as ra
+        from vibetome import readalong as ra
         sys.path.insert(0, str(Path(__file__).parent / 'fixtures'))
         from build_fixture_epub import build
         tmp = Path(tempfile.mkdtemp())
@@ -469,7 +533,7 @@ class EmotionReadalongTest(unittest.TestCase):
         out = tmp / 'story_readalong.epub'
         ra.build_epub(epub_path, [('OEBPS/chapter_1.xhtml', wav, timing)], out, granularity='word', log=lambda *_: None)
         with zipfile.ZipFile(out) as z:
-            smil = z.read('OEBPS/audiblez/chapter_001.smil').decode()
+            smil = z.read('OEBPS/vibetome/chapter_001.smil').decode()
             doc = z.read('OEBPS/chapter_1.xhtml').decode()
         ids = re.findall(r'chapter_1\.xhtml#([\w-]+)', smil)
         clips = [(float(a), float(b)) for a, b in re.findall(r'clipBegin="([\d.]+)s" clipEnd="([\d.]+)s"', smil)]

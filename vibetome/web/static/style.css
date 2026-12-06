@@ -267,6 +267,11 @@ th.c-num { text-align: right; }
 .emo.neutral:hover { outline-color: var(--muted); }
 .emo.flagged { text-decoration: underline dotted var(--warn) 2px; text-underline-offset: 3px; }
 .emo.dim { background: transparent; }
+.cache-row { display: flex; gap: 10px; align-items: center; justify-content: space-between; margin-top: 10px; }
+.cache-row[hidden] { display: none; }
+.emo.as-narration { text-decoration: underline dashed color-mix(in srgb, var(--muted) 60%, transparent) 1px; text-underline-offset: 3px; }
+.emo-pop label.pop-check { display: flex; gap: 8px; align-items: center; }
+.emo-pop label[hidden] { display: none; }
 .emo.selected { outline: 2px solid var(--accent); }
 .emo.flash { animation: flash 1.2s ease; }
 @keyframes flash { 0%, 60% { outline: 3px solid var(--warn); } 100% { outline: 0 solid transparent; } }
@@ -290,6 +295,19 @@ th.c-num { text-align: right; }
 .emo-pop .hint { color: var(--muted); font-size: .78rem; }
 
 /* ---------- emotion annotation ---------- */
+.cast-box { border: 1px solid var(--border); border-radius: 8px; padding: 6px 14px 12px; margin: 0 0 14px; }
+.cast-box legend { padding: 0 6px; }
+.cast-box p { margin: 4px 0 10px; }
+.voice-pick { display: flex; gap: 6px; align-items: center; }
+.voice-pick select { flex: 1; min-width: 0; }
+.cast-characters { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(150px, 220px) auto; gap: 6px 10px; align-items: center; margin: 12px 0 4px; }
+.cast-characters .head { font-size: .75rem; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.cast-characters .who { min-width: 0; }
+.cast-characters .who .aka { font-size: .78rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cast-characters .lines { font-variant-numeric: tabular-nums; color: var(--muted); font-size: .85rem; text-align: right; }
+.cast-characters .src { font-size: .7rem; border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; margin-left: 6px; color: var(--muted); }
+.cast-tools { display: flex; gap: 10px; align-items: center; justify-content: space-between; margin-top: 8px; }
+[data-kokoro][hidden] { display: none; }
 .emotion-box { border: 1px solid var(--border); border-radius: 8px; padding: 6px 14px 12px; margin: 0 0 14px; }
 .emotion-box legend { padding: 0 6px; }
 .emotion-box p { margin: 4px 0 10px; }

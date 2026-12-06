@@ -1,292 +1,195 @@
-# Audiblez: Generate  audiobooks from e-books
+# VibeTome: e-books into audiobooks and read-along EPUBs
 
-[![Installing via pip and running](https://github.com/santinic/audiblez/actions/workflows/pip-install.yaml/badge.svg)](https://github.com/santinic/audiblez/actions/workflows/pip-install.yaml)
-[![Git clone and run](https://github.com/santinic/audiblez/actions/workflows/git-clone-and-run.yml/badge.svg)](https://github.com/santinic/audiblez/actions/workflows/git-clone-and-run.yml)
-![PyPI - Python Version](https://img.shields.io/pypi/pyversions/audiblez)
-![PyPI - Version](https://img.shields.io/pypi/v/audiblez)
+> **VibeTome is vibe-coded.** Nearly all of it was written by an AI coding assistant ([Claude Code](https://claude.com/claude-code))
+> under human direction, on top of [audiblez](https://github.com/santinic/audiblez) by Claudio Santini.
+> It works for us and has tests, but it has not had a careful human code review. Read the code before you trust it
+> with anything that matters, and see [Credits](#credits).
 
-### v4 Now with Graphical interface, CUDA support, and many languages!
+VibeTome turns an `.epub` into a chaptered `.m4b` audiobook and, in the same run, a **read-along EPUB**: the
+original book with the audio built in, so reading apps highlight each word as it is spoken. It runs as a web app
+in Docker on an NVIDIA GPU, with a CLI for scripting.
 
-![Audiblez GUI on MacOSX](./imgs/mac.png)
+- **Two voice engines.** [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) is fast: a whole book in well under
+  an hour. [Qwen3-TTS](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) sounds far more natural and
+  gives each character their own voice, at about 1× real time (a 12-hour book takes about 12 hours).
+- **Emotion annotation.** A local LLM ([Ollama](https://ollama.com)) labels each paragraph's narration and
+  dialogue with a speaker, an emotion, an intensity and a pause. Kokoro renders that with voice blends, speed and
+  pauses; Qwen3-TTS gets a spoken direction per line ("Very tense and urgent, low and controlled.").
+- **Editors in the browser.** Read and fix each section's text before generating, review and correct the emotion
+  annotations, and cast a voice for every character. Every edit can be reverted, and a re-run only regenerates the
+  chapters you changed.
 
-Audiblez generates `.m4b` audiobooks from regular `.epub` e-books,
-using Kokoro's high-quality speech synthesis.
+## Quick start (Docker, NVIDIA GPU)
 
-[Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) is a recently published text-to-speech model with just 82M params and very natural sounding output.
-It's released under Apache licence and it was trained on < 100 hours of audio.
-It currently supports these languages: 🇺🇸 🇬🇧 🇪🇸 🇫🇷 🇮🇳 🇮🇹 🇯🇵 🇧🇷 🇨🇳
-
-On a Google Colab's T4 GPU via Cuda, **it takes about 5 minutes to convert "Animal's Farm" by Orwell** (which is about 160,000 characters) to audiobook, at a rate of about 600 characters per second.
-
-On my M2 MacBook Pro, on CPU, it takes about 1 hour, at a rate of about 60 characters per second.
-
-
-## How to install the Command Line tool
-
-If you have Python 3 on your computer, you can install it with pip.
-You also need `espeak-ng` and `ffmpeg` installed on your machine:
-
-```bash
-sudo apt install ffmpeg espeak-ng                   # on Ubuntu/Debian 🐧
-pip install audiblez
-```
-
-```bash
-brew install ffmpeg espeak-ng                       # on Mac 🍏
-pip install audiblez
-```
-
-Then you can convert an .epub directly with:
-
-```
-audiblez book.epub -v af_sky
-```
-
-It will first create a bunch of `book_chapter_1.wav`, `book_chapter_2.wav`, etc. files in the same directory,
-and at the end it will produce a `book.m4b` file with the whole book you can listen with VLC or any
-audiobook player.
-It will only produce the `.m4b` file if you have `ffmpeg` installed on your machine.
-
-## How to run the GUI
-
-The GUI is a simple graphical interface to use audiblez.
-You need some extra dependencies to run the GUI:
-
-```
-sudo apt install ffmpeg espeak-ng 
-sudo apt install libgtk-3-dev        # just for Ubuntu/Debian 🐧, Windows/Mac don't need this
-  
-pip install audiblez pillow wxpython
-```
-
-Then you can run the GUI with:
-```
-audiblez-ui
-```
-
-## How to run the Web UI in Docker (with CUDA)
-
-This fork adds a browser-based UI (`audiblez-web`, FastAPI) and a Docker image that runs it on an NVIDIA GPU.
 You need Docker with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
+The image bakes in Kokoro, Qwen3-TTS (~4.3 GB) and the word aligner (~1.2 GB), so it runs offline.
 
 ```bash
 docker compose up -d --build
+docker exec ollama ollama pull qwen2.5:7b-instruct    # once, for emotion annotation
 # then open http://localhost:8300
 ```
 
-Upload an `.epub`, pick a voice, speed and chapters (you can preview the voice first), and press Start.
-Click **📖 Text** on a section to read it. Unlock it to fix or remove paragraphs before generating; every edit
-can be reverted to the original, and the uploaded file itself is never changed.
-Jobs run one at a time in the background and their state is kept in `./data`, so you can close the browser.
-If the container restarts, unfinished jobs resume from the last completed chapter.
-When a book is done you can play the `.m4b` in the browser or download it.
+Upload an `.epub`, pick the engine, voice and chapters, and press **Start**. Jobs run in the background and their
+state is kept in `./data`, so you can close the browser; unfinished jobs resume after a restart. When a book is
+done you can play the `.m4b` in the browser and download it and the read-along EPUB.
 
-### Read-along EPUBs
-
-By default each book also produces a **read-along EPUB**: a copy of the original e-book with the audio built in
-(EPUB 3 Media Overlays), so reading apps that support it (Thorium, Apple Books, BookFusion, …) highlight the text as it's read.
-Because Audiblez generates the speech from the book's own text, the timings are exact, and no separate alignment
-step (like StoryTeller's) is needed. In each book's settings you can choose **word** highlighting (the default),
-**paragraph** highlighting, or turn it off. Kokoro only provides word timings for English voices, so other languages
-highlight sentence by sentence. From the CLI use `--readalong word|sentence|paragraph`.
-
-Settings (environment variables, see `docker-compose.yml`):
+The web UI has no authentication. Don't expose it to the internet without a reverse proxy with auth in front.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `AUDIBLEZ_DEVICE` | `auto` | default device for new books: `auto` (first GPU), `cuda:0`, `cuda:1`, … or `cpu` (`cpu` also hides the GPUs) |
-| `AUDIBLEZ_KEEP_WAVS` | `0` | `1` keeps the per-chapter `.wav` files after the `.m4b` is built |
-| `AUDIBLEZ_MAX_UPLOAD_MB` | `200` | upload size limit |
-| `AUDIBLEZ_DATA_DIR` | `/data` | where books, job state and outputs are stored |
+| `VIBETOME_DEVICE` | `auto` | default device for new books: `auto` (first GPU), `cuda:0`, `cuda:1`, … or `cpu` (`cpu` also hides the GPUs) |
+| `VIBETOME_KEEP_WAVS` | `0` (`1` in `docker-compose.yml`) | keep each chapter's audio after the `.m4b` is built, so a re-run only regenerates changed chapters (about 170 MB per hour of audio). **Free up space** on a finished book deletes it |
+| `VIBETOME_MAX_UPLOAD_MB` | `200` | upload size limit |
+| `VIBETOME_DATA_DIR` | `/data` | where books, job state and outputs are stored |
+| `VIBETOME_QWEN_MODEL` | `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` | the Qwen3-TTS model (baked in at build time: `--build-arg QWEN_MODEL=…`) |
+| `OLLAMA_URL` / `OLLAMA_MODEL` | `http://ollama:11434` / `qwen2.5:7b-instruct` | the LLM for emotion annotation and casting |
 
-With several GPUs, each book's settings include a **Device** dropdown (any GPU, or CPU). Books on different GPUs are generated in parallel, and books on the same GPU wait in that GPU's queue. By default all GPUs are passed to the container (`count: all`). Use `device_ids` in `docker-compose.yml` to expose only some of them. For a CPU-only image:
-`docker build --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cpu -t audiblez-web .` and drop the `deploy:` block.
+With several GPUs, each book has a **Device** setting. Books on different GPUs run in parallel; books on the same
+GPU queue. Qwen3-TTS needs about 5 GB of GPU memory plus 1.2 GB for the word aligner, so give it a GPU that isn't
+also running the LLM. Build without Qwen (about 6 GB smaller): `--build-arg QWEN=0`. CPU-only image:
+`docker build --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cpu -t vibetome .` and drop the `deploy:` blocks.
 
-The web UI has no authentication. Don't expose it to the internet without putting a reverse proxy with auth in front of it.
+Without Docker: `pip install ".[web,qwen]"` (torchaudio from the same index as your torch), then `vibetome-web`.
 
-Without Docker: `pip install ".[web]"` and run `audiblez-web --host 0.0.0.0 --port 8000`.
+## Voice engines
 
-## Emotion annotation (optional, local LLM)
+**Kokoro** (default) uses one voice for the whole book, picked from Kokoro's voices (the first letter is the
+language: `a` US English, `b` UK English, `e` Spanish, `f` French, `h` Hindi, `i` Italian, `j` Japanese, `p`
+Brazilian Portuguese, `z` Mandarin; see [Kokoro's voice list](https://huggingface.co/hexgrad/Kokoro-82M/blob/main/VOICES.md)).
+It takes a speed from 0.5× to 2×.
 
-Kokoro has no emotion input: it only takes phonemes, a voice (a style vector) and a speed. With
-`--annotate`, a local LLM served by [Ollama](https://ollama.com) first reads the book, paragraph by
-paragraph. Each paragraph is split into narration and dialogue (quoted text), and the LLM labels every
-span with an emotion, an intensity and a pause. Each span is then spoken with its own **voice blend,
-speed, loudness and pauses** taken from an emotion map. Without `--annotate`, nothing changes.
+**Qwen3-TTS** reads every line in its speaker's voice from the book's **cast**, with a direction made from the
+line's annotation. The cast uses Qwen's nine built-in voices (Ryan and Aiden are native English speakers; the
+others are Chinese, Japanese and Korean voices that also speak English). In the web UI the **Voices** panel lists
+every character found by emotion annotation, with a ▶ preview using one of their lines. A run picks voices for
+characters that don't have one yet: the LLM groups names of the same character ("Roquat", "Lord Roquat", "the
+gnome king") and guesses gender and age. Change any of them; changing a voice re-voices only the chapters where
+that character speaks. Without annotation, the narrator reads everything.
+
+The cast is stored as `<book>.cast.json` next to the audio and can be hand-edited:
+
+```json
+{"narrator": "serena", "dialogue": "aiden",
+ "speakers": {"Roquat|Lord Roquat|the gnome king": {"voice": "uncle_fu", "source": "user"},
+              "Evoldo": {"voice": "ryan", "source": "auto", "gender": "male", "age": "adult"}}}
+```
+
+Qwen3-TTS has no word timings of its own, so for read-along EPUBs each line is aligned to its text with
+torchaudio's MMS forced aligner, which adds a fraction of a second per line.
+
+## Read-along EPUBs
+
+Each book can also produce a copy of the original e-book with EPUB 3 Media Overlays, so apps that support them
+(Thorium, Apple Books, BookFusion, …) highlight the text as it is read. The speech is generated from the book's
+own text, so no separate alignment tool (such as Storyteller) is needed. Choose **word** highlighting (default),
+**paragraph**, or off. Kokoro's word timings exist only for English voices; other Kokoro languages highlight by
+sentence. CLI: `--readalong word|sentence|paragraph`.
+
+## Editing before you generate
+
+Click **📖 Text** on a section to read it. Unlock it to fix or remove paragraphs; every edit can be reverted to
+the original, and the uploaded file is never changed.
+
+Switch to **Emotions** to review the annotations without touching JSON. Spans are tinted by emotion (deeper for
+higher intensity, fainter for narration), long pauses show as ticks, and the legend counts and filters each
+emotion. **⚑ Needs review** steps through dialogue without a speaker, paragraphs the LLM failed on, invalid
+entries, and paragraphs whose text changed since annotation (**Re-annotate now** asks the LLM again for just that
+paragraph). Unlock and click a span to change its emotion, intensity, pause or speaker, or to mark quoted text as
+part of the narration (a quoted term such as *the "treatments" were…* is detected automatically). A hand-edited
+paragraph keeps the LLM's version and can always be reverted to it.
+
+## Emotion annotation
+
+With `--annotate` (or **Emotion annotation** in the web UI), a local LLM first reads the book paragraph by
+paragraph. Each paragraph is split into narration and dialogue (quoted text), and the LLM labels every span with a
+speaker, an emotion, an intensity and a pause. Without it, nothing changes.
 
 ```bash
-docker compose up -d ollama                              # or any Ollama server
-docker exec ollama ollama pull qwen2.5:7b-instruct       # once
-
-audiblez book.epub -v af_heart --annotate-only           # LLM pass only: writes book.annotations.json
-# ...look at / hand-edit book.annotations.json...
-audiblez book.epub -v af_heart --annotate --emotion-map my_emotions.yaml
+vibetome book.epub -c --annotate-only                    # LLM pass only: writes book.annotations.json
+vibetome book.epub -c --annotate -r word                 # Kokoro, with emotion and read-along
+vibetome book.epub -c --annotate -r word --engine qwen   # Qwen3-TTS with a cast
 ```
 
 | Option | Meaning |
 |---|---|
-| `--annotate` | run the annotation pass, then synthesize with it |
-| `--annotate-only` | run the annotation pass and write the sidecar, no audio |
+| `--annotate` / `--annotate-only` | run the annotation pass, then synthesize / stop after writing the sidecar |
 | `--ollama-url` / `--ollama-model` | server and model (defaults: `$OLLAMA_URL` / `$OLLAMA_MODEL`, else `http://localhost:11434` and `qwen2.5:7b-instruct`) |
-| `--emotion-map FILE` | YAML or JSON emotion map (defaults below) |
+| `--emotion-map FILE` | YAML or JSON emotion map (see below) |
 | `--annotations FILE` | sidecar path (default `<output>/<book>.annotations.json`) |
+| `--engine kokoro\|qwen`, `--cast FILE`, `--qwen-model ID` | voice engine; Qwen cast file (default `<output>/<book>.cast.json`) |
 | `--chapters 3,5-7` | only these chapters (numbers from the `#` column of the chapter table) |
 
-In the web UI, the same options are under **Emotion annotation** in each book's settings. The emotion
-map is `data/emotion_map.yaml`, created from the defaults on first start. You can also download the
-annotation file there, edit it and upload it again.
-
-To review annotations without touching JSON, open a section with **📖 Text** and switch to **Emotions**.
-Spans are tinted by emotion (deeper for higher intensity, fainter for narration), long pauses show as ticks,
-and the legend counts and filters each emotion. **⚑ Needs review** steps through dialogue without a speaker,
-paragraphs the LLM failed on, invalid entries, and paragraphs whose text changed since annotation (hatched;
-**Re-annotate now** asks Ollama for just that paragraph). Unlock the section and click a span to change its
-emotion, intensity, pause or speaker. A hand-edited paragraph keeps the LLM's version and can always be
-reverted to it. Edits change the chapter's fingerprint, so the next run re-voices only those chapters.
-
-**The annotation file** (`<book>.annotations.json`) is keyed by chapter number (the `#` column of the chapter table) and paragraph index (from 0) and stores a
+**The annotation file** (`<book>.annotations.json`) is keyed by chapter number and paragraph index and stores a
 hash of each paragraph's text. Reruns reuse it without calling the LLM, an interrupted run resumes, and you can
-hand-edit it: an entry is only replaced when its paragraph's text changes. An invalid edit (say, an unknown
-emotion) is reported and spoken as neutral, but left in the file for you to fix. Each span looks like this:
+hand-edit it: an entry is only replaced when its paragraph's text changes. An invalid edit is reported and spoken
+as neutral, but left in the file for you to fix. Each span looks like this:
 
 ```json
 {"type": "dialogue", "speaker": "Mara", "emotion": "fearful", "intensity": 0.7,
  "pause_after_ms": 300, "text": "“That’s a ship,”"}
 ```
 
-The emotions are `neutral, happy, sad, angry, fearful, tense, tender, excited, somber, whisper`. The file
-doesn't depend on Kokoro, so another TTS engine could read the same annotations. If the LLM returns invalid
-JSON, the request is retried once and then falls back to neutral. All LLM access lives in
-`audiblez/llm_ollama.py`, so another LLM engine can be swapped in.
+The emotions are `neutral, happy, sad, angry, fearful, tense, tender, excited, somber, whisper`. If the LLM
+returns invalid JSON, the request is retried once and then falls back to neutral. All LLM access lives in
+`vibetome/llm_ollama.py`.
 
-**The emotion map** sets how each emotion sounds. Every value describes full intensity, and the annotation's
-intensity scales the offset from `neutral`:
+**The emotion map** (`data/emotion_map.yaml` in Docker, created from the defaults on first start) sets how each
+emotion sounds. For Kokoro, every value describes full intensity and the annotation's intensity scales the offset
+from `neutral`:
 
 - speed = UI speed × (neutral.speed + (emotion.speed − neutral.speed) × intensity)
 - pause after a span = pause_after_ms + neutral.pause_ms + (emotion.pause_ms − neutral.pause_ms) × intensity
 - gain = neutral.gain + (emotion.gain − neutral.gain) × intensity
 - voice = base voice blended with the emotion's `voices` by `mix × intensity`
 
-Blended voices are weighted sums of Kokoro voicepacks, cached per blend. Sample `emotion_map.yaml`:
+For Qwen3-TTS, the `qwen:` section words the directions, and the pauses above still apply:
 
 ```yaml
-narrator_voice: af_heart              # null = the voice picked with -v / in the UI
-dialogue_voice: {af_heart: 0.6, af_bella: 0.4}
-speakers:                             # per-character voices; "|" separates name variants
-  Mara: af_nicole
+narrator_voice: af_heart              # Kokoro: null = the voice picked with -v / in the UI
+speakers:                             # Kokoro per-character voices; "|" separates name variants
   "Dr. Lewis|the doctor": am_adam
-  Captain Reyes: {am_onyx: 0.7, am_michael: 0.3}
-
 paragraph_pause_ms: 450               # silence between paragraphs
 scene_break_ms: 1600                  # at scene breaks: ***, <hr/>, ornament images, blank lines
 narration_intensity: 0.5              # narrator half as emotional as the dialogue (default 1.0)
 
 emotions:
-  neutral: {speed: 1.00, pause_ms: 0,   gain: 1.00}
-  happy:   {speed: 1.08, pause_ms: 0,   gain: 1.00, voices: {af_bella: 1.0}, mix: 0.3}
   sad:     {speed: 0.88, pause_ms: 250, gain: 0.95, voices: {af_nicole: 1.0}, mix: 0.4}
-  angry:   {speed: 1.10, pause_ms: 100, gain: 1.10}
-  fearful: {speed: 1.10, pause_ms: 150, gain: 0.95}
-  tense:   {speed: 1.04, pause_ms: 200, gain: 1.00}
-  tender:  {speed: 0.92, pause_ms: 150, gain: 0.90, voices: {af_nicole: 1.0}, mix: 0.3}
-  excited: {speed: 1.15, pause_ms: 0,   gain: 1.05}
-  somber:  {speed: 0.85, pause_ms: 350, gain: 0.95}
-  whisper: {speed: 0.90, pause_ms: 200, gain: 0.60, voices: {af_nicole: 1.0}, mix: 0.6}
+  whisper: {speed: 0.90, pause_ms: 200, gain: 0.60}
+
+qwen:
+  narration: "Calm, even audiobook narration."
+  styles:
+    sad: "sad and subdued, voice heavy"
 ```
 
-Keys you leave out keep the defaults in `audiblez/emotion_map.default.yaml`, which has no voice blends
-because voices are language-specific. Annotated chapters are written as `*.emo.wav` with a fingerprint,
-so editing the annotations or the map regenerates exactly the chapters that changed. Chapter markers in
-the `.m4b` work as usual. Annotation combines with read-along EPUBs (`--annotate --readalong word`): the
-highlighting follows the emotional delivery, pauses included.
+Keys you leave out keep the defaults in `vibetome/emotion_map.default.yaml`. Annotated chapters carry a
+fingerprint, so editing the annotations, the map or the cast regenerates exactly the chapters that changed.
 
-## How to run on Windows
-
-After many trials, on Windows we recommend to install audiblez in a Python venv:
-
-1. Open a Windows terminal
-2. Create anew folder: `mkdir audiblez`
-3. Enter the folder: `cd audiblez`
-4. Create a venv: `python -m venv venv`
-5. Activate the venv: `.\venv\Scripts\Activate.ps1`
-6. Install the dependencies: `pip install audiblez pillow wxpython`
-7. Now you can run `audiblez` or `audiblez-ui`
-8. For Cuda support, you need to install Pytorch accordingly: https://pytorch.org/get-started/locally/
-
-
-## Speed
-
-By default the audio is generated using a normal speed, but you can make it up to twice slower or faster by specifying a speed argument between 0.5 to 2.0:
+## CLI
 
 ```
-audiblez book.epub -v af_sky -s 1.5
+vibetome book.epub -v af_sky -c                 # Kokoro on the GPU
+vibetome book.epub -c --engine qwen --annotate  # Qwen3-TTS with emotion and a cast
+vibetome --help
 ```
 
-## Supported Voices
+`-p` picks chapters interactively, `-s` sets Kokoro's speed, `-o` the output folder. The CLI needs `ffmpeg` and
+`espeak-ng` installed for the `.m4b`.
 
-Use `-v` option to specify the voice to use. Available voices are listed here.
-The first letter is the language code and the second is the gender of the speaker e.g. `im_nicola` is an italian male voice.
+## Credits
 
-[For hearing samples of Kokoro-82M voices, go here](https://claudio.uk/posts/audiblez-v4.html)
+VibeTome is a vibe-coded project: designed by a human, written almost entirely by Claude Code.
 
-| Language                  | Voices                                                                                                                                                                                                                                     |
-|---------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| 🇺🇸 American English     | `af_alloy`, `af_aoede`, `af_bella`, `af_heart`, `af_jessica`, `af_kore`, `af_nicole`, `af_nova`, `af_river`, `af_sarah`, `af_sky`, `am_adam`, `am_echo`, `am_eric`, `am_fenrir`, `am_liam`, `am_michael`, `am_onyx`, `am_puck`, `am_santa` |
-| 🇬🇧 British English      | `bf_alice`, `bf_emma`, `bf_isabella`, `bf_lily`, `bm_daniel`, `bm_fable`, `bm_george`, `bm_lewis`                                                                                                                                          |
-| 🇪🇸 Spanish              | `ef_dora`, `em_alex`, `em_santa`                                                                                                                                                                                                           |
-| 🇫🇷 French               | `ff_siwis`                                                                                                                                                                                                                                 |
-| 🇮🇳 Hindi                | `hf_alpha`, `hf_beta`, `hm_omega`, `hm_psi`                                                                                                                                                                                                |
-| 🇮🇹 Italian              | `if_sara`, `im_nicola`                                                                                                                                                                                                                     |
-| 🇯🇵 Japanese             | `jf_alpha`, `jf_gongitsune`, `jf_nezumi`, `jf_tebukuro`, `jm_kumo`                                                                                                                                                                         |
-| 🇧🇷 Brazilian Portuguese | `pf_dora`, `pm_alex`, `pm_santa`                                                                                                                                                                                                           |
-| 🇨🇳 Mandarin Chinese     | `zf_xiaobei`, `zf_xiaoni`, `zf_xiaoxiao`, `zf_xiaoyi`, `zm_yunjian`, `zm_yunxi`, `zm_yunxia`, `zm_yunyang`                                                                                                                                 |
+- **[audiblez](https://github.com/santinic/audiblez)** by [Claudio Santini](https://claudio.uk) (MIT). VibeTome
+  started as a fork of it, and its e-book parsing, chapter detection, Kokoro pipeline and `.m4b` assembly are
+  still at the core. Thank you!
+- **[Alexandria Audiobook Generator](https://github.com/Finrandojin/alexandria-audiobook)** by Finrandojin (MIT).
+  Hearing what Qwen3-TTS can do there, with per-line voice directions and a voice per character, is what led to
+  VibeTome's Qwen3-TTS engine and cast. No code was copied; the ideas were.
+- [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) by hexgrad (Apache 2.0),
+  [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) by the Qwen team (Apache 2.0),
+  [MMS](https://ai.meta.com/blog/multilingual-model-speech-recognition/) forced alignment via torchaudio, and
+  [Ollama](https://ollama.com) for local LLMs.
 
-For more detaila about voice quality, check this document: [Kokoro-82M voices](https://huggingface.co/hexgrad/Kokoro-82M/blob/main/VOICES.md)
-
-## How to run on GPU
-
-By default, audiblez runs on CPU. If you pass the option `--cuda` it will try to use the Cuda device via Torch.
-
-Check out this example: [Audiblez running on a Google Colab Notebook with Cuda ](https://colab.research.google.com/drive/164PQLowogprWQpRjKk33e-8IORAvqXKI?usp=sharing]).
-
-We don't currently support Apple Silicon, as there is not yet a Kokoro implementation in MLX. As soon as it will be available, we will support it.
-
-## Manually pick chapters to convert
-
-Sometimes you want to manually select which chapters/sections in the e-book to read out loud.
-To do so, you can use `--pick` to interactively choose the chapters to convert (without running the GUI).
-
-
-## Help page
-
-For all the options available, you can check the help page `audiblez --help`:
-
-```
-usage: audiblez [-h] [-v VOICE] [-p] [-s SPEED] [-c] [-o FOLDER] epub_file_path
-
-positional arguments:
-  epub_file_path        Path to the epub file
-
-options:
-  -h, --help            show this help message and exit
-  -v VOICE, --voice VOICE
-                        Choose narrating voice: a, b, e, f, h, i, j, p, z
-  -p, --pick            Interactively select which chapters to read in the audiobook
-  -s SPEED, --speed SPEED
-                        Set speed from 0.5 to 2.0
-  -c, --cuda            Use GPU via Cuda in Torch if available
-  -o FOLDER, --output FOLDER
-                        Output folder for the audiobook and temporary files
-
-example:
-  audiblez book.epub -l en-us -v af_sky
-
-to use the GUI, run:
-  audiblez-ui
-```
-
-## Author
-
-by [Claudio Santini](https://claudio.uk) in 2025, distributed under MIT licence.
-
-Related Article: [Audiblez v4: Generate Audiobooks from E-books](https://claudio.uk/posts/audiblez-v4.html)
+Distributed under the MIT licence; see [LICENSE](LICENSE).

@@ -6,6 +6,11 @@ kept exactly as written. Only whitespace is collapsed and zero-width characters 
     paragraphs_from_xhtml(bytes) / paragraphs_from_text(str) -> [Paragraph]
     split_spans(text) -> [Span]
 
+A quoted term inside a sentence (The “treatments” were…, the number “13”, a “Z”-shaped
+serpent) is not speech. Its span stays a separate 'dialogue' span, so cached annotations keep
+lining up, but it is marked quoted_term=True. annotations.py then treats it as narration and
+merges it into the narration around it before synthesis.
+
 A Paragraph with scene_break_before=True follows a scene break: a line of symbols such as
 "***", "* * *" or "⁂", an <hr/>, an empty <p>, an image-only block such as an ornament
 (XHTML), or two or more blank lines (text).
@@ -33,12 +38,34 @@ DOUBLE_QUOTES = {
 }
 
 
+# A quoted run ending in one of these is speech ("Yes," / "Stop!"); a quoted term doesn't.
+SPEECH_END = '.,!?…—–;:'
+QUOTE_CHARS = ''.join(DOUBLE_QUOTES) + ''.join(DOUBLE_QUOTES.values()) + '‘’\''
+MAX_TERM_WORDS = 8
+
+
 @dataclass
 class Span:
     type: str  # 'narration' | 'dialogue'
     text: str
     start: int  # offsets into Paragraph.text
     end: int
+    quoted_term: bool = False  # dialogue-shaped, but a term quoted inside narration
+
+
+def is_quoted_term(text, start, end):
+    """Whether the quoted run text[start:end] is a term quoted inside a sentence rather than
+    speech: it is closed, short, has no speech-ending punctuation inside, and sits mid-sentence
+    (a word or comma right before it, or a word or hyphen right after: “Z”-shaped)."""
+    quoted = text[start:end]
+    if len(quoted) < 2 or quoted[-1] not in QUOTE_CHARS:
+        return False  # unclosed: a multi-paragraph speech
+    inner = quoted.strip(QUOTE_CHARS + ' ')
+    if not inner or inner[-1] in SPEECH_END or len(inner.split()) > MAX_TERM_WORDS:
+        return False
+    before = text[:start].rstrip()
+    after = text[end:end + 1]
+    return bool(before) and (before[-1].isalnum() or before[-1] == ',') or after.isalnum() or after in '-–'
 
 
 @dataclass
@@ -131,6 +158,9 @@ def split_spans(text):
             prev = spans.pop()
             s = prev.start
         spans.append(Span(kind, text[s:e], s, e))
+    for sp in spans:
+        if sp.type == 'dialogue':
+            sp.quoted_term = is_quoted_term(text, sp.start, sp.end)
     return spans
 
 
@@ -146,7 +176,7 @@ def _finish(raw_items):
             pending_break = bool(paragraphs)  # ignore breaks before the first paragraph
             continue
         if block_index is not None:
-            from audiblez import readalong as ra
+            from vibetome import readalong as ra
             text, raw_map = ra._normalize(item)  # same result as clean(), plus the index map
         else:
             text = clean(item)
@@ -189,7 +219,7 @@ def paragraphs_from_text(text):
 def paragraphs_from_xhtml(xhtml_bytes):
     """XHTML chapter: paragraphs are the innermost block elements with text (the same
     extraction the read-along feature uses). <hr/> and empty <p> elements mark scene breaks."""
-    from audiblez import readalong as ra
+    from vibetome import readalong as ra
     root = ra.parse_xhtml(xhtml_bytes)
     blocks = ra.find_block_elements(root)
     block_pos = {el: k for k, el in enumerate(blocks)}

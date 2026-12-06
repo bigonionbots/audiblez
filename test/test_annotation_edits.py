@@ -1,4 +1,4 @@
-"""Annotation editor in the web UI (audiblez/web/annotation_edits.py + JobStore wrappers).
+"""Annotation editor in the web UI (vibetome/web/annotation_edits.py + JobStore wrappers).
 No TTS model or LLM needed. Run from test/: python -m unittest test_annotation_edits"""
 import json
 import sys
@@ -6,9 +6,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from audiblez import annotations as ann
-from audiblez.web import annotation_edits as ae
-from audiblez.web.jobs import JobStore
+from vibetome import annotations as ann
+from vibetome.web import annotation_edits as ae
+from vibetome.web.jobs import JobStore
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 sys.path.insert(0, str(FIXTURES))
@@ -106,6 +106,20 @@ class AnnotationEditorTest(unittest.TestCase):
         view = ae.reannotate_paragraph(self.dir, self.ch, 2, FakeEngine())
         self.assertEqual(view['state'], 'ok')
         self.assertEqual([s['text'] for s in view['spans']], ['“Father?”', 'she called, trembling.'])
+
+    def test_mark_quote_as_narration(self):
+        self.annotate()
+        idx = self.ch['index']
+        v = self.store.edit_annotation(self.jid, idx, 'update', 2, span_index=0, fields={'as_narration': True})
+        self.assertTrue(v['spans'][0]['as_narration'])
+        self.assertEqual(v['spans'][0]['flags'], [])  # no "no speaker" warning for narration
+        self.assertIsNone(v['spans'][0]['speaker'])
+        self.assertNotIn('Mara', [s['speaker'] for s in v['spans'] if s.get('as_narration')])
+        with self.assertRaises(ValueError):  # narration spans have no quotes to reclassify
+            self.store.edit_annotation(self.jid, idx, 'update', 2, span_index=1, fields={'as_narration': True})
+        v = self.store.edit_annotation(self.jid, idx, 'update', 2, span_index=0, fields={'speaker': 'Mara'})
+        self.assertNotIn('as_narration', v['spans'][0])  # naming a speaker makes it speech again
+        self.assertEqual(v['spans'][0]['speaker'], 'Mara')
 
     def test_refused_while_running(self):
         self.annotate()

@@ -4,75 +4,74 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-Audiblez converts `.epub` e-books into `.m4b` audiobooks using the Kokoro-82M TTS model (`kokoro.KPipeline`). It ships three entry points (see `[project.scripts]` in `pyproject.toml`): `audiblez` (CLI, `audiblez/cli.py:cli_main`), `audiblez-ui` (wxPython GUI, `audiblez/ui.py:main`) and `audiblez-web` (FastAPI web UI, `audiblez/web/app.py:main`, installed with the `web` extra).
+VibeTome converts `.epub` e-books into `.m4b` audiobooks and read-along EPUBs, with two voice engines: Kokoro-82M (`kokoro.KPipeline`, fast) and Qwen3-TTS (`tts_qwen.py`, natural, about 1x real time). It is a vibe-coded fork of [audiblez](https://github.com/santinic/audiblez) (MIT; keep the attribution in README "Credits", `LICENSE` and the `core.py` header). The Qwen engine was inspired by [Alexandria](https://github.com/Finrandojin/alexandria-audiobook); no code was copied from it. Entry points (`[project.scripts]` in `pyproject.toml`): `vibetome` (CLI, `vibetome/cli.py:cli_main`) and `vibetome-web` (FastAPI web UI, `vibetome/web/app.py:main`, installed with the `web` extra). The original wxPython GUI was removed.
 
 ## Setup and commands
 
-System dependencies are required at runtime: `ffmpeg` (for m4b output) and `espeak-ng` (phonemizer backend). The GUI also needs `pip install pillow wxpython` (plus `libgtk-3-dev` on Debian/Ubuntu). Python must be `>=3.10,<3.13`. Packaging uses poetry-core; `deptry` is the only dev dependency.
+Runtime system dependencies: `ffmpeg` (m4b output), `espeak-ng` (phonemizer), `sox` (qwen-tts). Python `>=3.10,<3.13`. Packaging uses poetry-core. Extras: `web` (FastAPI), `qwen` (`qwen-tts`, which pins `transformers==4.57.x`; Kokoro works with it, and `torchaudio` must come from the same index as torch).
 
 ```bash
-pip install -e .                      # or: poetry install
-audiblez book.epub -v af_sky          # CLI; -p pick chapters, -s speed, -c cuda, -o output folder
-audiblez-ui                           # GUI
-python -m audiblez.cli --help
-```
-
-```bash
-pip install -e ".[web]" && AUDIBLEZ_DATA_DIR=./audiblez-data audiblez-web   # web UI on :8000
-docker compose up -d --build                                                  # web UI in Docker with an NVIDIA GPU
+docker compose up -d --build                     # web UI on :8300 with NVIDIA GPUs, plus Ollama
+pip install -e ".[web,qwen]" && VIBETOME_DATA_DIR=./vibetome-data vibetome-web
+vibetome book.epub -v af_sky -c                  # CLI; -p pick chapters, -s speed, -o output folder
+vibetome book.epub -c --annotate --engine qwen -r word
 ```
 
 ### Tests
 
-Tests are `unittest` classes in `test/`, and they **must be run from inside `test/`**: they use relative paths such as `../epub/gene.epub`, and `test_cli.py` shells out with `cd .. && python -m audiblez.cli ...`. The `epub/` fixture directory is not in the repo (`*.epub` is gitignored), so most tests need locally supplied epub files. `test_main.py` downloads its books with `wget` when they are missing.
+Tests are `unittest` classes in `test/` and **must be run from inside `test/`** (relative paths). The suites that need no model and no downloaded books run in the Docker image (it has every dependency):
 
 ```bash
-cd test
-python -m unittest test_find_chapters                                # one module
-python -m unittest test_find_chapters.FindChaptersTest.test_gene     # one test
-python -m unittest discover .                                        # all
+docker run --rm -v $PWD:/src -w /src/test -e PYTHONPATH=/src vibetome \
+  python -m unittest test_qwen test_emotion test_text_edits test_annotation_edits test_readalong
 ```
 
-The unit tests are disabled in CI. The GitHub workflows only run a smoke test: install the package, run `audiblez --help`, convert a DAISY test epub, and check that the `.m4b` exists (on Linux and Windows, Python 3.10–3.12).
+`test_find_chapters`, `test_main` and `test_cli` need upstream's `epub/` fixture books (not in the repo; `*.epub` is gitignored). The fixture for the rest is `test/fixtures/emotion_story/`, an unzipped EPUB that `build_fixture_epub.py` zips. CI (`.github/workflows/git-clone-and-run.yml`) only installs the package and converts one DAISY test book.
 
 ## Architecture
 
-- **Import quirk:** `audiblez/__init__.py` appends the package directory to `sys.path`. That is why `cli.py` does `from core import main` and `ui.py`'s `CoreThread` does `import core`, while other code uses `audiblez.core`. Don't "fix" one style without the other. Mixing them can import `core` twice as two different modules.
-- **`core.main()` is the whole pipeline**, shared by the CLI and the GUI:
-  1. Read the epub with ebooklib. Extract title, creator, and cover (`find_cover`).
-  2. `find_document_chapters_and_extract_texts` turns every `ITEM_DOCUMENT` into plain text. It keeps only `title/p/h1-h4/li` tags and adds a trailing `.` to each so TTS pauses. It also sets `chapter.chapter_index`, which the GUI uses as the chapter ID.
-  3. Chapter selection: either `selected_chapters` is passed in (GUI), or `pick_chapters` (interactive `pick`, CLI `-p`), or the heuristic `find_good_chapters`/`is_chapter`. The heuristic matches filenames like `chapter`, `part_N`, `ch_N`, `split_N` with more than 100 chars, and falls back to all non-empty docs. `test_find_chapters.py` pins this heuristic's expected output for real books.
-  4. Per chapter: `gen_audio_segments` splits sentences with spaCy `xx_ent_wiki_sm` (auto-downloaded by `load_spacy`). For non-English voices it force-splits sentences over 400 chars, because Kokoro truncates them. Each sentence goes through `KPipeline`, and the audio is written to `<book>_chapter_<i>_<voice>_<xhtml>.wav` at 24 kHz.
-  5. **Resumability:** an existing chapter wav is skipped. Re-running after an interruption continues where it left off. Delete the wavs to force regeneration.
-  6. If ffmpeg is present: `create_index_file` writes ffmpeg chapter metadata, then `create_m4b` concatenates the wavs (concat demuxer) and muxes in the cover and chapters.
-- **Voice → language:** the first letter of the voice name is Kokoro's `lang_code` (`a` US English, `b` UK English, `e`, `f`, `h`, `i`, `j`, `p`, `z`). The voice list and flags live in `audiblez/voices.py`. `set_espeak_library()` locates libespeak-ng per OS (`ESPEAK_LIBRARY` env var overrides it).
-- **GUI ↔ core contract:** the GUI runs `core.main` in a `CoreThread` and passes a `post_event(name, **kwargs)` callback. Core emits `CORE_STARTED`, `CORE_CHAPTER_STARTED`/`CORE_CHAPTER_FINISHED` (with `chapter_index`), `CORE_PROGRESS` (with `stats`), and `CORE_FINISHED`. These map to wx custom events in `ui.py`'s `EVENTS` dict. To add an event, update both sides.
-- `main()` also accepts `max_chapters`/`max_sentences`, which the tests use to keep runs short.
-- CUDA: the CLI `-c` flag calls `torch.set_default_device('cuda')` before importing core. The ETA estimate assumes 500 chars/s on GPU and 50 chars/s on CPU.
+- **`core.main()` is the whole pipeline**, shared by the CLI and the web UI:
+  1. Read the epub with ebooklib. Extract title, creator, language and cover (`find_cover`).
+  2. `find_document_chapters_and_extract_texts` turns every `ITEM_DOCUMENT` into plain text (only `title/p/h1-h4/li`, each ending in `.`), and sets `chapter.chapter_index`. The 1-based `#` in the chapter table is `chapter_index + 1`; sidecars and `--chapters` use it.
+  3. Chapter selection: `selected_chapters` (web UI), `chapter_numbers` (`--chapters`), `pick_chapters` (`-p`), or the heuristic `find_good_chapters`/`is_chapter` (`test_find_chapters.py` pins it).
+  4. Per chapter, by mode: plain Kokoro (`gen_audio_segments`, spaCy `xx_ent_wiki_sm` sentences), read-along Kokoro (`readalong.synthesize_chapter`), annotated Kokoro (`emotion.synthesize_chapter`, `*.emo.wav`), or Qwen (`tts_qwen.synthesize_chapter`, `*.qwen.wav`). Audio is 24 kHz.
+  5. **Resumability:** an existing chapter wav is skipped. Annotated and Qwen chapters also need a matching `.fingerprint`, so edits regenerate exactly the changed chapters.
+  6. If ffmpeg is present: `create_index_file` (chapter metadata), `create_m4b` (concat demuxer, single-pass AAC), then the read-along EPUB.
+- **Voice → language (Kokoro):** the first letter of the voice is Kokoro's `lang_code` (`a` US English, `b` UK English, `e`, `f`, `h`, `i`, `j`, `p`, `z`). See `vibetome/voices.py`.
+- **Progress events:** core calls `post_event(name, **kwargs)`: `CORE_STARTED`, `CORE_CHAPTER_STARTED`/`CORE_CHAPTER_FINISHED` (`chapter_index`), `CORE_PROGRESS` (`stats`), `CORE_ANNOTATION_PROGRESS`, `CORE_BUILDING` (`step='m4b'`, or `'epub'` with `done`/`total`), `CORE_FINISHED`. The web JobStore consumes them.
+- `main()` also accepts `max_chapters`/`max_sentences` (for Qwen, `max_sentences` caps planned lines) to keep test runs short.
 
-## Web UI (`audiblez/web/`)
+## Web UI (`vibetome/web/`)
 
-- `app.py`: FastAPI routes under `/api/*`. It serves `static/` (plain HTML/CSS/JS, no build step) at `/`. Configuration comes only from `AUDIBLEZ_*` env vars. `AUDIBLEZ_DEVICE` (`auto`/`cuda:N`/`cpu`) sets the default device for new jobs. `cpu` also clears `CUDA_VISIBLE_DEVICES` before torch is imported.
-- `jobs.py`: `JobStore` persists each job as `DATA_DIR/jobs/<id>/job.json`, with `book.epub`, `cover`, `log.txt` and `out/` alongside it. **One worker thread per device** (each visible GPU plus `cpu`, each with its own queue; the job's `device` field picks it) runs `core.main(..., device=...)`, which passes it to `KPipeline(device=...)`. It with `output_folder=out/` and the user's `selected_chapters`. Progress arrives through the same `post_event` callback the wx GUI uses. Cancelling works by raising `JobCancelled` from inside `post_event`. `sys.stdout` is replaced once by `_ThreadTee`, which routes each worker thread's prints into that job's `log.txt`. Workers run concurrently, so never swap `sys.stdout` per job. Queued or running jobs are re-queued on startup and resume through core's skip-existing-wav behavior.
-- Uploads are saved as `book.epub`, so core's output is always `out/book.m4b`. The download filename comes from the epub title.
-- **Section text editing** (`edits.py`): per-paragraph overrides keyed by `find_block_elements` block index live in `<job>/edits.json`. `book.epub` is never modified. Each run builds `<job>/edited/book.epub` (same file name, so outputs stay `out/book.*`) and every mode runs from it. Saving edits deletes that section's chapter wav/timing/fingerprint files. `AnnotationStore.find_entry` falls back to a text-hash match, so emptying a paragraph doesn't re-annotate the rest of the chapter.
-- **Annotation editor** (`annotation_edits.py`): the text dialog's Emotions view. It rebuilds a section's current paragraphs (original + edits, via `edits.chapter_xhtml`) and matches them to sidecar entries by hash, reporting each block as `ok`/`invalid`/`stale`/`missing` with review flags. Span edits store the LLM's original as `llm_spans`/`llm_status` (first edit only) so `revert` restores it; `reannotate` runs one paragraph through `annotations.annotate_paragraph`. JobStore refuses edits while a job is queued or running. Tests: `test_annotation_edits.py`.
-- Core also emits `CORE_BUILDING` (`step='m4b'`, or `step='epub'` with `done`/`total` per chapter) while assembling outputs; it is registered in `ui.py`'s `EVENTS` too.
-- `Dockerfile`: python:3.12-slim with torch CUDA wheels from the PyTorch index (`TORCH_INDEX`/`TORCH_VERSION` build args). The spaCy models and the Kokoro weights and voices are baked in (`HF_HOME=/opt/hf`), so the container runs with `HF_HUB_OFFLINE=1`.
+- `app.py`: FastAPI routes under `/api/*`; serves `static/` (plain HTML/CSS/JS, no build step) at `/`. Configuration comes only from env vars: `VIBETOME_DEVICE` (`auto`/`cuda:N`/`cpu`; `cpu` also clears `CUDA_VISIBLE_DEVICES` before torch is imported), `VIBETOME_KEEP_WAVS`, `VIBETOME_MAX_UPLOAD_MB`, `VIBETOME_DATA_DIR`, `VIBETOME_QWEN_MODEL`, `OLLAMA_URL`/`OLLAMA_MODEL`. `/api/info` reports devices, voices, Ollama and `engines` (Qwen availability and presets).
+- `jobs.py`: `JobStore` persists each job as `DATA_DIR/jobs/<id>/job.json` with `book.epub`, `cover`, `log.txt` and `out/`. **One worker thread per device** (each visible GPU plus `cpu`, each with its own queue) runs `core.main(..., device=..., engine=...)`. Cancelling raises `JobCancelled` inside `post_event`. `sys.stdout` is replaced once by `_ThreadTee`, which routes each worker thread's prints into its job's `log.txt`; never swap `sys.stdout` per job. Queued/running jobs are re-queued on startup and resume via skip-existing-wav.
+- `VIBETOME_KEEP_WAVS=1` (set in `docker-compose.yml`) keeps per-chapter wav/timing/fingerprint files so re-runs only regenerate changed chapters. `JobStore.free_space` (`POST /api/jobs/{id}/free-space`) deletes them; `cache_bytes` reports their size.
+- Uploads are saved as `book.epub`, so outputs are always `out/book.*`; the download filename comes from the epub title.
+- **Section text editing** (`edits.py`): per-paragraph overrides keyed by `readalong.find_block_elements` block index in `<job>/edits.json`. `book.epub` is never modified; each run builds `<job>/edited/book.epub` and every mode runs from it. Saving edits deletes that section's chapter outputs. `AnnotationStore.find_entry` falls back to a text-hash match, so emptying a paragraph doesn't re-annotate the rest.
+- **Annotation editor** (`annotation_edits.py`): the text dialog's Emotions view. Rebuilds a section's current paragraphs and matches them to sidecar entries by hash (`ok`/`invalid`/`stale`/`missing` plus review flags). Span edits keep the LLM's original as `llm_spans`/`llm_status` so `revert` restores it; `reannotate` runs one paragraph through the LLM. Edits are refused while the job is queued or running.
+- **Cast panel** (`cast_edits.py`, Qwen only): lists annotated speakers (aliases grouped by cast entry), saves hand-picked voices (`source: 'user'`) to `out/book.cast.json`, and `suggest` fills uncast speakers via the LLM. `/api/qwen/preview` caches samples in `DATA_DIR/previews/`.
+- `Dockerfile`: python:3.12-slim, torch (+ torchaudio) CUDA wheels from the PyTorch index (`TORCH_INDEX`/`TORCH_VERSION`), spaCy models, and Kokoro, Qwen3-TTS and the MMS aligner weights baked in (`HF_HOME=/opt/hf`, `TORCH_HOME=/opt/torch`) so the container runs with `HF_HUB_OFFLINE=1`. `--build-arg QWEN=0` leaves Qwen out.
 
-## Read-along EPUB (`audiblez/readalong.py`)
+## Read-along EPUB (`vibetome/readalong.py`)
 
-`core.main(..., readalong='word'|'sentence'|'paragraph')` (CLI `-r`) also writes `<book>_readalong.epub` with EPUB 3 Media Overlays.
-- In this mode the spoken text comes from `readalong.extract_blocks()` (innermost block elements of the raw XHTML, parsed with lxml after HTML named entities are rewritten), **not** from `find_document_chapters_and_extract_texts`. The same deterministic extraction runs again at build time. Each chapter's `*.timing.json` stores a digest of the block texts, so a mismatch is detected.
-- `synthesize_chapter` calls Kokoro once per sentence. Timings are char ranges in a block's raw text. Word timings come from `KPipeline` result `tokens[].start_ts/end_ts`, which exist only for English (`a`/`b`). Tokens are matched back to the text exactly, then on letters/digits only (the G2P merges words and drops punctuation).
-- `build_epub` copies the original zip and rewrites only the narrated XHTML files and the OPF. `wrap_ranges` inserts `<span id>` elements by flattening a block and rebuilding it, splitting inline elements a range cuts through (only the first copy keeps its `id`). SMIL clips are made contiguous (readers skip audio that isn't covered by a clip). The chapter-1 intro is in the audio but deliberately not covered by any clip. EPUB 2 sources are upgraded to 3.0 with a generated nav doc.
-- Tests: `cd test && python -m unittest test_readalong` (pure, no model needed).
+`core.main(..., readalong='word'|'sentence'|'paragraph')` (CLI `-r`) also writes `<book>_readalong.epub` with EPUB 3 Media Overlays (assets in a `vibetome/` folder next to the OPF).
+- Spoken text comes from `readalong.extract_blocks()` (innermost block elements of the raw XHTML, parsed with lxml after HTML named entities are rewritten), **not** from `find_document_chapters_and_extract_texts`. Each chapter's `*.timing.json` stores a digest of the block texts so a mismatch is detected.
+- Timings are char ranges in a block's raw text. Kokoro word timings come from `KPipeline` result `tokens[].start_ts/end_ts` (English `a`/`b` only), matched back exactly, then on letters/digits only. Qwen word timings come from `align.Aligner` (torchaudio MMS_FA forced alignment of each line against its known text; numbers spelled out with num2words; unalignable words interpolated by `fill_gaps`).
+- `build_epub` copies the original zip and rewrites only the narrated XHTML and the OPF. `wrap_ranges` inserts `<span id>`s, splitting inline elements a range cuts through. SMIL clips are made contiguous. The chapter-1 intro is in the audio but not covered by a clip. EPUB 2 sources are upgraded to 3.0.
 
 ## Emotion annotation (`segmenter.py`, `annotations.py`, `llm_ollama.py`, `emotion.py`)
 
-`core.main(..., annotate=True | annotate_only=True)` (CLI `--annotate` / `--annotate-only`). Without these flags, nothing in the plain path changes.
-- `segmenter`: paragraphs come from the same lxml block extraction as read-along (`paragraphs_from_xhtml`). `<hr/>`, an empty `<p>`, image-only blocks (ornaments) and symbol lines like `***` mark scene breaks. A paragraph starting mid-speech (`”` before any opener) begins with dialogue. `split_spans` separates quoted dialogue from narration and keeps punctuation verbatim.
-- `annotations`: engine-agnostic. It holds the JSON schema, the prompt (previous and next paragraph as context), `validate_spans` (the segmenter is authoritative for span count, type and text), one retry then neutral fallback, the `AnnotationStore` sidecar (keyed `chapters[ci].paragraphs[pi]` + text hash; it never overwrites an unparsable file), and `annotate_book` (tqdm bar, per-chapter emotion counts, `CORE_ANNOTATION_PROGRESS` events). `engine.check()` only runs when something is uncached, so hand-edited reruns work without Ollama.
-- `llm_ollama`: the only module that does HTTP (stdlib urllib). Engines implement `name`, `describe()`, `check()`, `chat_json(system, user, schema)`. `LLMUnavailable` aborts the pass; other errors count as a failed attempt.
-- `emotion`: the Kokoro side. `EmotionMap` (packaged `emotion_map.default.yaml` deep-merged with the user's file) computes `render()` from intensity offsets around neutral. `VoiceBlender` caches weighted sums of voicepacks; KPipeline accepts a CPU FloatTensor voice and still indexes `pack[len(ps)-1]`. `synthesize_chapter` inserts numpy-zero silences and, when given `timing={}` (read-along on), records sentence/word timings in `readalong`'s format. Positions map back to raw block text through `Paragraph.block_index`/`raw_map`, set by `segmenter.paragraphs_from_xhtml`. Annotated chapters are `*.emo.wav` plus a `.fingerprint` (annotations + map + voice + speed + scene-break positions). `narration_intensity` in the map scales narration spans' intensity.
-- Tests: `cd test && python -m unittest test_emotion test_text_edits test_annotation_edits` (fixture: `test/fixtures/emotion_story/`, an unzipped EPUB; `build_fixture_epub.py` zips it).
+`core.main(..., annotate=True | annotate_only=True)` (CLI `--annotate` / `--annotate-only`). Without these, the plain path is unchanged.
+- `segmenter`: paragraphs from the same lxml block extraction as read-along (`paragraphs_from_xhtml`). `<hr/>`, empty `<p>`, image-only blocks and symbol lines like `***` are scene breaks. A paragraph starting mid-speech begins with dialogue. `split_spans` separates quoted dialogue from narration and marks short mid-sentence quotes as `quoted_term` (The “treatments” were…).
+- `annotations`: engine-agnostic. JSON schema, prompt (neighbour paragraphs as context), `validate_spans` (the segmenter is authoritative for span count, type and text; `as_narration` defaults from `quoted_term`), one retry then neutral fallback, `merge_narration` (folds `as_narration` spans into surrounding narration before synthesis), the `AnnotationStore` sidecar (format `vibetome-annotations`; legacy `audiblez-annotations` files still load; keyed `chapters[#].paragraphs[pi]` + text hash; never overwrites an unparsable file), and `annotate_book`. `engine.check()` only runs when something is uncached.
+- `llm_ollama`: the only module that does HTTP (stdlib urllib). Engines implement `name`, `describe()`, `check()`, `chat_json(system, user, schema)`.
+- `emotion` (Kokoro): `EmotionMap` (packaged `emotion_map.default.yaml` deep-merged with the user's file) computes `render()` from intensity offsets around neutral. `VoiceBlender` caches weighted sums of voicepacks. `synthesize_chapter` inserts silences and records read-along timings via `Paragraph.block_index`/`raw_map`. The map fingerprint excludes the `qwen:` section.
+
+## Qwen3-TTS engine (`tts_qwen.py`, `align.py`)
+
+`core.main(..., engine='qwen')` (CLI `--engine qwen`). Without annotation, paragraphs are still segmented and read neutrally by the narrator.
+- `Cast`: narrator / default dialogue / per-speaker preset voices (`PRESETS`, the CustomVoice model's 9 speakers), aliases joined by `|`, value `narrator` allowed for speakers. Stored as `<output>/<book>.cast.json` (`cast_path`). `core.prepare_cast` loads it and `suggest_cast` fills uncast annotated speakers (LLM groups aliases and guesses gender/age; without an LLM, distinct voices in order); entries record `source: 'user'|'auto'`.
+- `instruct(span, emap)`: the per-line direction from emotion + intensity (narration scaled by `narration_intensity`), worded by the map's `qwen:` section.
+- `plan_chapter` builds the chapter's units (one TTS call each; spans over `MAX_UNIT_CHARS` split at sentences) with pauses from the emotion map. `chapter_fingerprint` hashes the units, so a cast change re-voices only chapters where that voice is used.
+- `QwenTTS.generate` batches by count and characters, sorted by length, and splits a batch in half on CUDA OOM. `shared_tts` keeps one model per (device, model) for jobs and previews (thread lock), unloaded after 15 idle minutes.
+- Tests: `test_qwen.py` (fakes the model and aligner; includes an end-to-end `core.main(engine='qwen')` run).

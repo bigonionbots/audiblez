@@ -2,16 +2,16 @@
 import argparse
 import sys
 
-from audiblez.voices import voices, available_voices_str
+from vibetome.voices import voices, available_voices_str
 
 
 def cli_main():
     voices_str = ', '.join(voices)
-    epilog = ('example:\n' +
-              '  audiblez book.epub -l en-us -v af_sky\n\n' +
-              'to run GUI just run:\n'
-              '  audiblez-ui\n\n' +
-              'available voices:\n' +
+    epilog = ('examples:\n' +
+              '  vibetome book.epub -v af_sky -c\n' +
+              '  vibetome book.epub -c --annotate --engine qwen -r word\n\n' +
+              'web UI: vibetome-web (or docker compose up -d)\n\n' +
+              'available Kokoro voices:\n' +
               available_voices_str)
     default_voice = 'af_sky'
     parser = argparse.ArgumentParser(epilog=epilog, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -35,6 +35,12 @@ def cli_main():
     emo.add_argument('--emotion-map', default=None, metavar='FILE', help='YAML/JSON emotion map (see README)')
     emo.add_argument('--annotations', default=None, metavar='FILE',
                      help='Annotation sidecar path (default: <output>/<book>.annotations.json)')
+    eng = parser.add_argument_group('voice engine')
+    eng.add_argument('--engine', choices=['kokoro', 'qwen'], default='kokoro',
+                     help='kokoro (fast) or qwen (Qwen3-TTS: more natural, about 1x real time; needs the qwen-tts package)')
+    eng.add_argument('--qwen-model', default=None, metavar='ID', help='Qwen3-TTS CustomVoice model id')
+    eng.add_argument('--cast', default=None, metavar='FILE',
+                     help='Qwen voice cast JSON (default: <output>/<book>.cast.json, created on first run)')
     parser.add_argument('-o', '--output', default='.', help='Output folder for the audiobook and temporary files', metavar='FOLDER')
 
     if len(sys.argv) == 1:
@@ -50,11 +56,12 @@ def cli_main():
         else:
             print('CUDA GPU not available. Defaulting to CPU')
 
-    from core import main
+    from vibetome.core import main
     main(args.epub_file_path, args.voice, args.pick, args.speed, args.output, readalong=args.readalong,
          annotate=args.annotate, annotate_only=args.annotate_only, ollama_url=args.ollama_url,
          ollama_model=args.ollama_model, emotion_map=args.emotion_map, annotations_path=args.annotations,
-         chapter_numbers=parse_chapter_list(args.chapters))
+         chapter_numbers=parse_chapter_list(args.chapters), engine=args.engine, qwen_model=args.qwen_model,
+         cast_path=args.cast, device='cuda' if args.cuda and args.engine == 'qwen' else None)
 
 
 def parse_chapter_list(spec):
