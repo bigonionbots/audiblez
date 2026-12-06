@@ -4,6 +4,7 @@
 # Kokoro-82M model for high-quality text-to-speech synthesis.
 # by Claudio Santini 2025 - https://claudio.uk
 import os
+import sys
 import traceback
 from glob import glob
 
@@ -70,7 +71,10 @@ def set_espeak_library():
 
 
 def main(file_path, voice, pick_manually, speed, output_folder='.',
-         max_chapters=None, max_sentences=None, selected_chapters=None, post_event=None):
+         max_chapters=None, max_sentences=None, selected_chapters=None, post_event=None, device=None, readalong=None):
+    """readalong: None, or 'word' / 'sentence' / 'paragraph' to also write <book>_readalong.epub
+    (EPUB 3 Media Overlays) with that highlighting granularity. Word timings exist only for
+    English voices; other languages fall back to sentence highlighting."""
     if post_event: post_event('CORE_STARTED')
     load_spacy()
     if output_folder != '.':
@@ -98,6 +102,16 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
         else:
             selected_chapters = find_good_chapters(document_chapters)
     print_selected_chapters(document_chapters, selected_chapters)
+
+    if readalong:
+        from audiblez import readalong as ra
+        if readalong not in ra.GRANULARITIES:
+            raise ValueError(f'readalong must be one of {ra.GRANULARITIES}')
+        # Speak the text exactly as the read-along extractor sees it, so timings map back to the XHTML.
+        for c in selected_chapters:
+            c.ra_zip_path = ra.chapter_zip_path(file_path, c.file_name)
+            _, c.ra_blocks = ra.extract_blocks(ra.read_zip_member(file_path, c.ra_zip_path))
+            c.extracted_text = ra.blocks_tts_text(c.ra_blocks)
     texts = [c.extracted_text for c in selected_chapters]
 
     has_ffmpeg = shutil.which('ffmpeg') is not None
@@ -114,16 +128,21 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
     eta = strfdelta((stats.total_chars - stats.processed_chars) / stats.chars_per_sec)
     print(f'Estimated time remaining (assuming {stats.chars_per_sec} chars/sec): {eta}')
     set_espeak_library()
-    pipeline = KPipeline(lang_code=voice[0])  # a for american or b for british etc.
+    # device: None = auto (CUDA if available), or e.g. 'cpu', 'cuda', 'cuda:1'
+    pipeline = KPipeline(lang_code=voice[0], repo_id='hexgrad/Kokoro-82M', device=device)  # a for american or b for british etc.
 
     chapter_wav_files = []
+    readalong_chapters = []  # (zip path, wav path, timing path)
     for i, chapter in enumerate(selected_chapters, start=1):
         if max_chapters and i > max_chapters: break
         text = chapter.extracted_text
         xhtml_file_name = chapter.get_name().replace(' ', '_').replace('/', '_').replace('\\', '_')
         chapter_wav_path = Path(output_folder) / filename.replace(extension, f'_chapter_{i}_{voice}_{xhtml_file_name}.wav')
         chapter_wav_files.append(chapter_wav_path)
-        if Path(chapter_wav_path).exists():
+        timing_path = chapter_wav_path.with_suffix('.timing.json')
+        if readalong:
+            readalong_chapters.append((chapter.ra_zip_path, chapter_wav_path, timing_path))
+        if Path(chapter_wav_path).exists() and (not readalong or timing_path.exists()):
             print(f'File for chapter {i} already exists. Skipping')
             stats.processed_chars += len(text)
             if post_event:
@@ -132,17 +151,25 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
         if len(text.strip()) < 10:
             print(f'Skipping empty chapter {i}')
             chapter_wav_files.remove(chapter_wav_path)
+            if readalong:
+                readalong_chapters.pop()
             continue
-        if i == 1:
-            # add intro text
-            text = f'{title} – {creator}.\n\n' + text
+        intro = f'{title} – {creator}.\n\n' if i == 1 else ''
         start_time = time.time()
         if post_event: post_event('CORE_CHAPTER_STARTED', chapter_index=chapter.chapter_index)
-        audio_segments = gen_audio_segments(
-            pipeline, text, voice, speed, stats, post_event=post_event, max_sentences=max_sentences)
+        if readalong:
+            audio_segments, timing = ra.synthesize_chapter(
+                pipeline, chapter.ra_blocks, voice, speed, intro_text=intro or None, max_sentences=max_sentences,
+                on_progress=lambda n: advance_progress(stats, n, post_event))
+        else:
+            text = intro + text
+            audio_segments = gen_audio_segments(
+                pipeline, text, voice, speed, stats, post_event=post_event, max_sentences=max_sentences)
         if audio_segments:
             final_audio = np.concatenate(audio_segments)
             soundfile.write(chapter_wav_path, final_audio, sample_rate)
+            if readalong:
+                ra.save_timing(timing_path, timing)
             end_time = time.time()
             delta_seconds = end_time - start_time
             chars_per_sec = len(text) / delta_seconds
@@ -152,10 +179,23 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
         else:
             print(f'Warning: No audio generated for chapter {i}')
             chapter_wav_files.remove(chapter_wav_path)
+            if readalong:
+                readalong_chapters.pop()
 
     if has_ffmpeg:
         create_index_file(title, creator, chapter_wav_files, output_folder)
         create_m4b(chapter_wav_files, filename, cover_image, output_folder)
+        if readalong and readalong_chapters:
+            print('Creating read-along EPUB...')
+            try:
+                ra.build_epub(file_path,
+                              [(zp, wav, ra.load_timing(tp)) for zp, wav, tp in readalong_chapters],
+                              Path(output_folder) / filename.replace(extension, '_readalong.epub'),
+                              granularity=readalong)
+            except Exception:
+                # The .m4b is already done, so don't lose it because the EPUB step failed.
+                traceback.print_exc(file=sys.stdout)
+                print('Read-along EPUB could not be created (the .m4b is fine).')
         if post_event: post_event('CORE_FINISHED')
 
 
@@ -229,14 +269,19 @@ def gen_audio_segments(pipeline, text, voice, speed, stats=None, max_sentences=N
         if max_sentences and i > max_sentences: break
         for gs, ps, audio in pipeline(sent_text, voice=voice, speed=speed, split_pattern=r'\n\n\n'):
             audio_segments.append(audio)
-        if stats:
-            stats.processed_chars += len(sent_text)
-            stats.progress = stats.processed_chars * 100 // stats.total_chars
-            stats.eta = strfdelta((stats.total_chars - stats.processed_chars) / stats.chars_per_sec)
-            if post_event: post_event('CORE_PROGRESS', stats=stats)
-            print(f'Estimated time remaining: {stats.eta}')
-            print('Progress:', f'{stats.progress}%\n')
+        advance_progress(stats, len(sent_text), post_event)
     return audio_segments
+
+
+def advance_progress(stats, n_chars, post_event=None):
+    if not stats:
+        return
+    stats.processed_chars += n_chars
+    stats.progress = min(100, stats.processed_chars * 100 // max(1, stats.total_chars))
+    stats.eta = strfdelta(max(0, stats.total_chars - stats.processed_chars) / stats.chars_per_sec)
+    if post_event: post_event('CORE_PROGRESS', stats=stats)
+    print(f'Estimated time remaining: {stats.eta}')
+    print('Progress:', f'{stats.progress}%\n')
 
 
 def gen_text(text, voice='af_heart', output_file='text.wav', speed=1, play=False):
@@ -321,30 +366,25 @@ def strfdelta(tdelta, fmt='{D:02}d {H:02}h {M:02}m {S:02}s'):
     return f.format(fmt, **values)
 
 
-def concat_wavs_with_ffmpeg(chapter_files, output_folder, filename):
-    wav_list_txt = Path(output_folder) / filename.replace('.epub', '_wav_list.txt')
-    with open(wav_list_txt, 'w') as f:
+def write_concat_list(chapter_files, list_path):
+    """Write an ffmpeg concat-demuxer list. Paths are absolute (ffmpeg resolves relative
+    entries against the list file's folder, not the cwd) and single quotes are escaped."""
+    with open(list_path, 'w', encoding='utf-8') as f:
         for wav_file in chapter_files:
-            f.write(f"file '{wav_file}'\n")
-    concat_file_path = Path(output_folder) / filename.replace('.epub', '.tmp.mp4')
-    subprocess.run([
-        'ffmpeg', '-y', '-f', 'concat', '-safe', '0', '-i', wav_list_txt,
-        # '-c', 'copy',
-        '-c:a',  'libfdk_aac',
-        '-b:a',  '192k',
-        concat_file_path])
-    Path(wav_list_txt).unlink()
-    return concat_file_path
+            escaped = str(Path(wav_file).resolve()).replace("'", "'\\''")
+            f.write(f"file '{escaped}'\n")
 
 
 def create_m4b(chapter_files, filename, cover_image, output_folder):
-    concat_file_path = concat_wavs_with_ffmpeg(chapter_files, output_folder, filename)
-    final_filename = Path(output_folder) / filename.replace('.epub', '.m4b')
-    chapters_txt_path = Path(output_folder) / "chapters.txt"
+    output_folder = Path(output_folder)
+    wav_list_txt = output_folder / filename.replace('.epub', '_wav_list.txt')
+    write_concat_list(chapter_files, wav_list_txt)
+    final_filename = output_folder / filename.replace('.epub', '.m4b')
+    chapters_txt_path = output_folder / "chapters.txt"
     print('Creating M4B file...')
 
     if cover_image:
-        cover_file_path = Path(output_folder) / 'cover'
+        cover_file_path = output_folder / 'cover'
         with open(cover_file_path, 'wb') as f:
             f.write(cover_image)
         cover_image_args = [
@@ -356,11 +396,12 @@ def create_m4b(chapter_files, filename, cover_image, output_folder):
     else:
         cover_image_args = []
 
+    # Single pass: concat the chapter wavs and encode once with ffmpeg's built-in AAC encoder
+    # (libfdk_aac is non-free and missing from most distro ffmpeg builds).
     proc = subprocess.run([
         'ffmpeg',
         '-y',  # Overwrite output
-        
-        '-i', f'{concat_file_path}',  # Input audio
+        '-f', 'concat', '-safe', '0', '-i', f'{wav_list_txt}',  # Input audio (all chapters)
         '-i', f'{chapters_txt_path}',  # Input chapters
         *cover_image_args,  # Cover image (if provided)
 
@@ -368,16 +409,19 @@ def create_m4b(chapter_files, filename, cover_image, output_folder):
         '-c:a', 'aac',  # Convert to AAC
         '-b:a', '64k',  # Reduce bitrate for smaller size
 
-        '-map_metadata', '1', # Map metadata
+        '-map_metadata', '1',  # Map metadata
 
         '-f', 'mp4',  # Output as M4B
         f'{final_filename}'  # Output file
     ])
 
-    Path(concat_file_path).unlink()
+    wav_list_txt.unlink(missing_ok=True)
     if proc.returncode == 0:
         print(f'{final_filename} created. Enjoy your audiobook.')
         print('Feel free to delete the intermediary .wav chapter files, the .m4b is all you need.')
+    else:
+        print(f'ffmpeg failed with exit code {proc.returncode}; {final_filename} was not created.')
+    return proc.returncode == 0
 
 
 def probe_duration(file_name):

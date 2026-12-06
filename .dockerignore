@@ -1,0 +1,14 @@
+.git
+.github
+.venv
+venv
+**/__pycache__
+*.pyc
+data
+audiblez-data
+samples
+imgs
+test
+*.wav
+*.m4b
+*.epub

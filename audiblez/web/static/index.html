@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Audiblez</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎧</text></svg>">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo">🎧</span> Audiblez <span class="sub">e-book → audiobook</span></div>
+  <div id="device" class="device-badge" title="Synthesis device">…</div>
+</header>
+
+<div class="layout">
+  <aside class="sidebar">
+    <label class="dropzone" id="dropzone">
+      <input type="file" id="file-input" accept=".epub,application/epub+zip" hidden>
+      <span class="dz-icon">+</span>
+      <span class="dz-text"><strong>New audiobook</strong><br><small>Drop an .epub here or click to browse</small></span>
+    </label>
+    <div id="upload-status" class="upload-status" hidden></div>
+    <h2 class="side-title">Books</h2>
+    <ul id="job-list" class="job-list"></ul>
+    <p id="job-list-empty" class="muted small">No books yet.</p>
+  </aside>
+
+  <main id="main" class="main">
+    <section class="empty-state" id="empty-state">
+      <div class="empty-icon">📚</div>
+      <h1>Turn an e-book into an audiobook</h1>
+      <p class="muted">Upload an .epub, choose a voice and the chapters to read, and Audiblez generates an
+        <code>.m4b</code> audiobook with chapter markers and the book's cover.
+        Jobs run in the background on the server, so you can close this tab and come back later.</p>
+    </section>
+    <section id="job-view" hidden></section>
+  </main>
+</div>
+
+<template id="tpl-job">
+  <div class="book-head">
+    <img class="cover" alt="">
+    <div class="cover placeholder">📖</div>
+    <div class="book-meta">
+      <h1 class="title"></h1>
+      <div class="author muted"></div>
+      <div class="meta-row"><span class="pill state"></span><span class="filename muted small"></span></div>
+    </div>
+    <div class="head-actions">
+      <button class="btn ghost danger" data-act="delete">Delete</button>
+    </div>
+  </div>
+
+  <div class="card status-card" data-part="status">
+    <div class="status-line">
+      <strong class="status-title"></strong>
+      <span class="status-msg muted"></span>
+    </div>
+    <div class="bar big"><div class="fill"></div></div>
+    <div class="stats muted small">
+      <span data-stat="progress"></span>
+      <span data-stat="chars"></span>
+      <span data-stat="rate"></span>
+      <span data-stat="eta"></span>
+    </div>
+    <div class="row-actions">
+      <button class="btn danger" data-act="cancel">Cancel</button>
+    </div>
+  </div>
+
+  <div class="card result-card" data-part="result">
+    <div class="result-top">
+      <div>
+        <strong>Your audiobook is ready</strong>
+        <div class="muted small result-info"></div>
+      </div>
+      <div class="downloads">
+        <a class="btn primary" data-act="download">⬇ Audiobook .m4b</a>
+        <a class="btn" data-act="download-epub" hidden>⬇ Read-along .epub</a>
+      </div>
+    </div>
+    <audio controls preload="none" class="player"></audio>
+  </div>
+
+  <div class="card error-card" data-part="error">
+    <strong class="err-title"></strong>
+    <div class="err-msg"></div>
+  </div>
+
+  <div class="card settings-card" data-part="settings">
+    <div class="card-head">
+      <h2>Settings</h2>
+      <button class="btn ghost small" data-act="toggle-settings" hidden>Show</button>
+    </div>
+    <div class="settings-body">
+      <div class="grid2">
+        <label class="field">
+          <span>Voice</span>
+          <select data-field="voice"></select>
+          <small class="muted">The first letter of the voice sets the language: <code>a</code> US English, <code>b</code> UK English, and so on.</small>
+        </label>
+        <label class="field">
+          <span>Speed <output data-field="speed-out">1.00×</output></span>
+          <input type="range" min="0.5" max="2" step="0.05" value="1" data-field="speed">
+          <div class="range-labels muted small"><span>0.5×</span><span>1×</span><span>2×</span></div>
+        </label>
+        <label class="field" data-part="device-field">
+          <span>Device</span>
+          <select data-field="device"></select>
+          <small class="muted device-hint"></small>
+        </label>
+        <label class="field">
+          <span>Read-along EPUB</span>
+          <select data-field="readalong">
+            <option value="word">Highlight each word</option>
+            <option value="paragraph">Highlight each paragraph</option>
+            <option value="off">Off (audiobook only)</option>
+          </select>
+          <small class="muted readalong-hint"></small>
+        </label>
+      </div>
+      <div class="field">
+        <span>Voice preview</span>
+        <div class="preview-row">
+          <textarea data-field="preview-text" rows="2" maxlength="600"></textarea>
+          <button class="btn" data-act="preview">▶ Preview</button>
+        </div>
+        <audio class="preview-audio" controls hidden></audio>
+      </div>
+    </div>
+  </div>
+
+  <div class="card chapters-card">
+    <div class="card-head">
+      <h2>Chapters</h2>
+      <div class="chapter-tools">
+        <button class="btn ghost small" data-act="sel-auto" title="Chapters detected automatically">Auto</button>
+        <button class="btn ghost small" data-act="sel-all">All</button>
+        <button class="btn ghost small" data-act="sel-none">None</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table class="chapters">
+        <thead><tr><th class="c-check"></th><th class="c-num">#</th><th>Section</th><th class="c-num">Chars</th><th>Status</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="start-row" data-part="start">
+      <div class="muted small selection-summary"></div>
+      <button class="btn primary" data-act="start">Start</button>
+    </div>
+  </div>
+
+  <details class="card log-card">
+    <summary>Log</summary>
+    <pre class="log"></pre>
+  </details>
+</template>
+
+<script src="app.js"></script>
+</body>
+</html>

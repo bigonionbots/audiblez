@@ -17,8 +17,16 @@ dependencies = [
     "misaki[zh] (>=0.9.2)",
     "tabulate (>=0.9.0,<0.10.0)",
     "epub-toc (>=1.0.0,<2.0.0)",
-    "qwen-tts (>=0.1.1,<0.2.0)",
 ]
+
+[project.optional-dependencies]
+web = [
+    "fastapi (>=0.115,<1.0)",
+    "uvicorn[standard] (>=0.30,<1.0)",
+    "python-multipart (>=0.0.9)",
+]
+
+[tool.poetry]
 exclude = [
     "imgs",
     "test",
@@ -41,6 +49,7 @@ Issues = "https://github.com/santinic/audiblez/issues"
 [project.scripts]
 audiblez = "audiblez.cli:cli_main"
 audiblez-ui = "audiblez.ui:main"
+audiblez-web = "audiblez.web.app:main"
 
 [tool.poetry.group.dev.dependencies]
 deptry = "^0.23.0"

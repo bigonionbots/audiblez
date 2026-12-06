@@ -1,0 +1,282 @@
+"""FastAPI web front end for audiblez.
+
+Run with `audiblez-web` (see main() below) or `uvicorn audiblez.web.app:app`.
+Configuration via environment variables:
+    AUDIBLEZ_DATA_DIR    where uploads, jobs and outputs are stored (default ./audiblez-data)
+    AUDIBLEZ_DEVICE      default device for new jobs: 'auto' (first GPU, else CPU), 'cuda:N' or 'cpu'.
+                         'cpu' also hides the GPUs entirely. Each job can pick its own device in the UI.
+    AUDIBLEZ_KEEP_WAVS   '1' keeps per-chapter wavs after the .m4b is built (default: delete them)
+    AUDIBLEZ_MAX_UPLOAD_MB  upload size limit (default 200)
+"""
+import argparse
+import io
+import os
+import re
+import threading
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+if os.environ.get('AUDIBLEZ_DEVICE', 'auto').lower() == 'cpu':
+    os.environ['CUDA_VISIBLE_DEVICES'] = ''  # must happen before torch is imported
+
+from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi.responses import FileResponse, Response, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from audiblez.voices import voices, flags, flags_win
+from audiblez.web.jobs import JobStore
+
+STATIC_DIR = Path(__file__).parent / 'static'
+DATA_DIR = Path(os.environ.get('AUDIBLEZ_DATA_DIR', './audiblez-data')).resolve()
+KEEP_WAVS = os.environ.get('AUDIBLEZ_KEEP_WAVS', '0') == '1'
+MAX_UPLOAD = int(os.environ.get('AUDIBLEZ_MAX_UPLOAD_MB', '200')) * 1024 * 1024
+ALL_VOICES = {v for vs in voices.values() for v in vs}
+
+store: JobStore = None
+devices = []         # [{'id': 'cuda:0', 'name': ..., 'memory_gb': ...}, ..., {'id': 'cpu', ...}]
+default_device = 'cpu'
+
+
+def _detect_devices():
+    import torch
+    found = []
+    for i in range(torch.cuda.device_count()):
+        props = torch.cuda.get_device_properties(i)
+        found.append({'id': f'cuda:{i}', 'kind': 'cuda', 'name': props.name,
+                      'memory_gb': round(props.total_memory / 1024 ** 3, 1)})
+    found.append({'id': 'cpu', 'kind': 'cpu', 'name': 'CPU', 'memory_gb': None})
+    wanted = os.environ.get('AUDIBLEZ_DEVICE', 'auto').lower()
+    if wanted == 'cuda':
+        wanted = 'cuda:0'
+    ids = [d['id'] for d in found]
+    if wanted not in ids:
+        if wanted != 'auto':
+            print(f'audiblez-web: AUDIBLEZ_DEVICE={wanted} not available, using auto')
+        wanted = ids[0]  # first GPU, or CPU if there is none
+    return found, wanted
+
+
+def _device_name(device_id):
+    d = next((d for d in devices if d['id'] == device_id), None)
+    return d['name'] if d else device_id
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    global store, devices, default_device
+    import audiblez.core as core
+    devices, default_device = _detect_devices()
+    for d in devices:
+        print(f"audiblez-web: device {d['id']}: {d['name']}" + (f" ({d['memory_gb']} GB)" if d['memory_gb'] else ''))
+    print(f'audiblez-web: default device {default_device}, data in {DATA_DIR}')
+    core.load_spacy()
+    core.set_espeak_library()
+    store = JobStore(DATA_DIR, [d['id'] for d in devices], default_device, keep_wavs=KEEP_WAVS)
+    store.start_workers()
+    yield
+
+
+app = FastAPI(title='Audiblez', lifespan=lifespan)
+
+
+def _job_or_404(job_id):
+    try:
+        return store.get(job_id)
+    except KeyError:
+        raise HTTPException(404, 'Job not found')
+
+
+def _summary(job):
+    return {k: v for k, v in job.items() if k != 'chapters'} | _extras(job) | {
+        'selected_count': sum(1 for c in job['chapters'] if c['selected']),
+        'done_count': sum(1 for c in job['chapters'] if c['status'] == 'done'),
+    }
+
+
+def _extras(job):
+    return {
+        'device_name': _device_name(job.get('device')),
+        'queue_position': store.queue_position(job) if job['state'] == 'queued' else None,
+    }
+
+
+@app.get('/api/info')
+def info():
+    names = {'a': 'American English', 'b': 'British English', 'e': 'Spanish', 'f': 'French', 'h': 'Hindi',
+             'i': 'Italian', 'j': 'Japanese', 'p': 'Brazilian Portuguese', 'z': 'Mandarin Chinese'}
+    with store.lock:
+        busy = {d: store.jobs[j]['title'] for d, j in store.running.items() if j in store.jobs}
+    return {
+        'devices': [d | {'busy_with': busy.get(d['id'])} for d in devices],
+        'default_device': default_device,
+        'languages': [{'code': code, 'name': names.get(code, flags_win.get(code, code)), 'flag': flags.get(code, ''),
+                       'voices': vs} for code, vs in voices.items()],
+        'default_voice': 'af_heart',
+        'max_upload_mb': MAX_UPLOAD // (1024 * 1024),
+    }
+
+
+@app.get('/api/jobs')
+def list_jobs():
+    return [_summary(j) for j in store.list()]
+
+
+@app.post('/api/jobs')
+async def upload(file: UploadFile = File(...)):
+    if not (file.filename or '').lower().endswith('.epub'):
+        raise HTTPException(400, 'Please upload an .epub file')
+    data = await file.read(MAX_UPLOAD + 1)
+    if len(data) > MAX_UPLOAD:
+        raise HTTPException(413, f'File is larger than {MAX_UPLOAD // (1024 * 1024)} MB')
+    try:
+        return store.create_from_upload(file.filename, data)
+    except Exception as e:
+        raise HTTPException(400, f'Could not read this epub: {e}')
+
+
+@app.get('/api/jobs/{job_id}')
+def get_job(job_id: str):
+    job = _job_or_404(job_id)
+    return job | _extras(job)
+
+
+class StartRequest(BaseModel):
+    voice: str
+    speed: float = Field(1.0, ge=0.5, le=2.0)
+    chapters: list[int]
+    device: str | None = None
+    readalong: Literal['word', 'sentence', 'paragraph', 'off'] = 'word'
+
+
+@app.post('/api/jobs/{job_id}/start')
+def start_job(job_id: str, req: StartRequest):
+    _job_or_404(job_id)
+    if req.voice not in ALL_VOICES:
+        raise HTTPException(400, f'Unknown voice {req.voice}')
+    try:
+        job = store.start(job_id, req.voice, req.speed, req.chapters, req.device,
+                          None if req.readalong == 'off' else req.readalong)
+        return job | _extras(job)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
+@app.post('/api/jobs/{job_id}/cancel')
+def cancel_job(job_id: str):
+    _job_or_404(job_id)
+    job = store.cancel(job_id)
+    return job | _extras(job)
+
+
+@app.delete('/api/jobs/{job_id}')
+def delete_job(job_id: str):
+    _job_or_404(job_id)
+    try:
+        store.delete(job_id)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    return {'ok': True}
+
+
+@app.get('/api/jobs/{job_id}/cover')
+def cover(job_id: str):
+    job = _job_or_404(job_id)
+    path = store.dir(job_id) / 'cover'
+    if not path.exists():
+        raise HTTPException(404, 'No cover')
+    return FileResponse(path, media_type=job.get('cover_type') or 'image/jpeg',
+                        headers={'Cache-Control': 'max-age=86400'})
+
+
+def _download_name(job):
+    name = re.sub(r'[^\w\- .,()\'&]+', '', job['title']).strip() or 'audiobook'
+    return f'{name[:120]}.m4b'
+
+
+@app.get('/api/jobs/{job_id}/audio')
+def audio(job_id: str, download: bool = False):
+    job = _job_or_404(job_id)
+    path = store.dir(job_id) / 'out' / 'book.m4b'
+    if job['state'] != 'done' or not path.exists():
+        raise HTTPException(404, 'Audiobook not ready')
+    # FileResponse supports Range requests, so the browser player can seek.
+    return FileResponse(path, media_type='audio/mp4',
+                        filename=_download_name(job),
+                        content_disposition_type='attachment' if download else 'inline')
+
+
+@app.get('/api/jobs/{job_id}/epub')
+def readalong_epub(job_id: str):
+    job = _job_or_404(job_id)
+    path = store.dir(job_id) / 'out' / 'book_readalong.epub'
+    if job['state'] != 'done' or not job.get('epub_size') or not path.exists():
+        raise HTTPException(404, 'Read-along EPUB not available')
+    return FileResponse(path, media_type='application/epub+zip',
+                        filename=_download_name(job)[:-4] + ' (read-along).epub')
+
+
+@app.get('/api/jobs/{job_id}/log', response_class=PlainTextResponse)
+def log(job_id: str, tail: int = 300):
+    _job_or_404(job_id)
+    path = store.dir(job_id) / 'log.txt'
+    if not path.exists():
+        return ''
+    with open(path, 'rb') as f:
+        f.seek(0, os.SEEK_END)
+        f.seek(max(0, f.tell() - 256 * 1024))
+        lines = f.read().decode('utf-8', errors='replace').splitlines()
+    return '\n'.join(lines[-tail:])
+
+
+class PreviewRequest(BaseModel):
+    voice: str
+    speed: float = Field(1.0, ge=0.5, le=2.0)
+    text: str = Field(..., min_length=1, max_length=600)
+    device: str | None = None
+
+
+_pipelines = {}
+_preview_lock = threading.Lock()
+
+
+@app.post('/api/preview')
+def preview(req: PreviewRequest):
+    """Synthesize a short sample. Runs in FastAPI's threadpool, alongside the job workers."""
+    if req.voice not in ALL_VOICES:
+        raise HTTPException(400, f'Unknown voice {req.voice}')
+    device = req.device or default_device
+    if device not in {d['id'] for d in devices}:
+        raise HTTPException(400, f'Unknown device {device}')
+    import numpy as np
+    import soundfile
+    from kokoro import KPipeline
+    import audiblez.core as core
+    with _preview_lock:
+        key = (req.voice[0], device)
+        if key not in _pipelines:
+            _pipelines[key] = KPipeline(lang_code=key[0], repo_id='hexgrad/Kokoro-82M', device=device)
+        segments = core.gen_audio_segments(_pipelines[key], req.text, req.voice, req.speed)
+    if not segments:
+        raise HTTPException(400, 'Nothing to say')
+    buf = io.BytesIO()
+    soundfile.write(buf, np.concatenate(segments), core.sample_rate, format='WAV')
+    return Response(buf.getvalue(), media_type='audio/wav')
+
+
+app.mount('/', StaticFiles(directory=STATIC_DIR, html=True), name='static')
+
+
+def main():
+    import uvicorn
+    parser = argparse.ArgumentParser(description='Audiblez web UI')
+    parser.add_argument('--host', default=os.environ.get('AUDIBLEZ_HOST', '127.0.0.1'))
+    parser.add_argument('--port', type=int, default=int(os.environ.get('AUDIBLEZ_PORT', '8000')))
+    args = parser.parse_args()
+    uvicorn.run(app, host=args.host, port=args.port)
+
+
+if __name__ == '__main__':
+    main()

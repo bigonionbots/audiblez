@@ -1,0 +1,22 @@
+services:
+  audiblez:
+    build: .
+    image: audiblez-web
+    container_name: audiblez
+    ports:
+      - "8300:8000"   # host:container
+    volumes:
+      - ./data:/data              # uploaded books, job state, generated .m4b files
+    environment:
+      AUDIBLEZ_DEVICE: auto       # default device for new books: auto | cuda:0 | cuda:1 | cpu
+      AUDIBLEZ_KEEP_WAVS: "0"     # '1' keeps per-chapter .wav files after the .m4b is built
+      HF_HUB_OFFLINE: "1"         # model and voices are baked into the image
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all          # expose every GPU; pick one per book in the UI
+              # device_ids: ["0", "1"]   # or expose only specific GPUs (see `nvidia-smi -L`)
+              capabilities: [gpu]

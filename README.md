@@ -64,6 +64,46 @@ Then you can run the GUI with:
 audiblez-ui
 ```
 
+## How to run the Web UI in Docker (with CUDA)
+
+This fork adds a browser-based UI (`audiblez-web`, FastAPI) and a Docker image that runs it on an NVIDIA GPU.
+You need Docker with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
+
+```bash
+docker compose up -d --build
+# then open http://localhost:8300
+```
+
+Upload an `.epub`, pick a voice, speed and chapters (you can preview the voice first), and press Start.
+Jobs run one at a time in the background and their state is kept in `./data`, so you can close the browser.
+If the container restarts, unfinished jobs resume from the last completed chapter.
+When a book is done you can play the `.m4b` in the browser or download it.
+
+### Read-along EPUBs
+
+By default each book also produces a **read-along EPUB**: a copy of the original e-book with the audio built in
+(EPUB 3 Media Overlays), so reading apps that support it (Thorium, Apple Books, BookFusion, …) highlight the text as it's read.
+Because Audiblez generates the speech from the book's own text, the timings are exact, and no separate alignment
+step (like StoryTeller's) is needed. In each book's settings you can choose **word** highlighting (the default),
+**paragraph** highlighting, or turn it off. Kokoro only provides word timings for English voices, so other languages
+highlight sentence by sentence. From the CLI use `--readalong word|sentence|paragraph`.
+
+Settings (environment variables, see `docker-compose.yml`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AUDIBLEZ_DEVICE` | `auto` | default device for new books: `auto` (first GPU), `cuda:0`, `cuda:1`, … or `cpu` (`cpu` also hides the GPUs) |
+| `AUDIBLEZ_KEEP_WAVS` | `0` | `1` keeps the per-chapter `.wav` files after the `.m4b` is built |
+| `AUDIBLEZ_MAX_UPLOAD_MB` | `200` | upload size limit |
+| `AUDIBLEZ_DATA_DIR` | `/data` | where books, job state and outputs are stored |
+
+With several GPUs, each book's settings include a **Device** dropdown (any GPU, or CPU). Books on different GPUs are generated in parallel, and books on the same GPU wait in that GPU's queue. By default all GPUs are passed to the container (`count: all`). Use `device_ids` in `docker-compose.yml` to expose only some of them. For a CPU-only image:
+`docker build --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cpu -t audiblez-web .` and drop the `deploy:` block.
+
+The web UI has no authentication. Don't expose it to the internet without putting a reverse proxy with auth in front of it.
+
+Without Docker: `pip install ".[web]"` and run `audiblez-web --host 0.0.0.0 --port 8000`.
+
 ## How to run on Windows
 
 After many trials, on Windows we recommend to install audiblez in a Python venv:
