@@ -35,12 +35,13 @@ def cli_main():
     emo.add_argument('--emotion-map', default=None, metavar='FILE', help='YAML/JSON emotion map (see README)')
     emo.add_argument('--annotations', default=None, metavar='FILE',
                      help='Annotation sidecar path (default: <output>/<book>.annotations.json)')
+    parser.add_argument('--readalong-bitrate', choices=['32k', '48k', '64k'], default='48k',
+                        help='AAC bitrate of the audio inside the read-along EPUB (default 48k; 32k halves the size of 64k)')
     eng = parser.add_argument_group('voice engine')
     eng.add_argument('--engine', choices=['kokoro', 'qwen'], default='kokoro',
-                     help='kokoro (fast) or qwen (Qwen3-TTS: more natural, about 1x real time; needs the qwen-tts package)')
-    eng.add_argument('--qwen-model', default=None, metavar='ID', help='Qwen3-TTS CustomVoice model id')
+                     help='kokoro (fast) or qwen (Qwen3-TTS: a designed voice per character, about 1x real time; needs the qwen extra)')
     eng.add_argument('--cast', default=None, metavar='FILE',
-                     help='Qwen voice cast JSON (default: <output>/<book>.cast.json, created on first run)')
+                     help='Qwen cast JSON: voice descriptions and speaker mapping (default: <output>/<book>.cast.json, created on first run)')
     parser.add_argument('-o', '--output', default='.', help='Output folder for the audiobook and temporary files', metavar='FOLDER')
 
     if len(sys.argv) == 1:
@@ -60,8 +61,8 @@ def cli_main():
     main(args.epub_file_path, args.voice, args.pick, args.speed, args.output, readalong=args.readalong,
          annotate=args.annotate, annotate_only=args.annotate_only, ollama_url=args.ollama_url,
          ollama_model=args.ollama_model, emotion_map=args.emotion_map, annotations_path=args.annotations,
-         chapter_numbers=parse_chapter_list(args.chapters), engine=args.engine, qwen_model=args.qwen_model,
-         cast_path=args.cast, device='cuda' if args.cuda and args.engine == 'qwen' else None)
+         chapter_numbers=parse_chapter_list(args.chapters), engine=args.engine,
+         cast_path=args.cast, readalong_bitrate=args.readalong_bitrate, device='cuda' if args.cuda and args.engine == 'qwen' else None)
 
 
 def parse_chapter_list(spec):

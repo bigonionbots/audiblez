@@ -141,9 +141,8 @@ def _engines():
     return {
         'kokoro': {'available': True, 'label': 'Kokoro', 'speed': 'fast'},
         'qwen': {'available': tts_qwen.is_available(), 'label': 'Qwen3-TTS', 'speed': 'about 1x real time',
-                 'model': os.environ.get('VIBETOME_QWEN_MODEL') or tts_qwen.DEFAULT_MODEL,
-                 'presets': [dict(p, id=k) for k, p in tts_qwen.PRESETS.items()],
-                 'default_narrator': tts_qwen.DEFAULT_NARRATOR, 'default_dialogue': tts_qwen.DEFAULT_DIALOGUE},
+                 'models': [tts_qwen.base_model_id(), tts_qwen.design_model_id()],
+                 'emotions': list(tts_qwen.REFERENCE_LINES)},
     }
 
 
@@ -194,6 +193,7 @@ class StartRequest(BaseModel):
     ollama_url: str | None = Field(None, max_length=300)
     ollama_model: str | None = Field(None, max_length=200)
     engine: Literal['kokoro', 'qwen'] = 'kokoro'
+    readalong_bitrate: Literal['32k', '48k', '64k'] = '48k'
 
 
 @app.post('/api/jobs/{job_id}/start')
@@ -208,7 +208,7 @@ def start_job(job_id: str, req: StartRequest):
                           None if req.readalong == 'off' else req.readalong,
                           annotation={'annotate': req.annotate, 'annotate_only': req.annotate_only,
                                       'ollama_url': req.ollama_url, 'ollama_model': req.ollama_model},
-                          engine=req.engine)
+                          engine=req.engine, readalong_bitrate=req.readalong_bitrate)
         return job | _extras(job)
     except ValueError as e:
         raise HTTPException(409, str(e))
@@ -418,16 +418,28 @@ _preview_lock = threading.Lock()
 
 # ---------- Qwen3-TTS cast ----------
 
+class VoiceEdit(BaseModel):
+    description: str | None = Field(None, max_length=400)
+    reseed: bool = False
+
+
 class CastEdit(BaseModel):
-    narrator: str | None = None
-    dialogue: str | None = None
-    voices: dict[str, str | None] | None = None  # character key -> preset (None: pick automatically)
+    accent: str | None = Field(None, max_length=120)
+    narrator: VoiceEdit | None = None
+    other: VoiceEdit | None = None
+    # speaker name -> {"as": "own" | character name | "@narrator" | "@other" | null, "description", "reseed"}
+    speakers: dict[str, dict] | None = None
 
 
 class CastSuggest(BaseModel):
-    redo_auto: bool = False
     ollama_url: str | None = Field(None, max_length=300)
     ollama_model: str | None = Field(None, max_length=200)
+
+
+class CastPreview(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)   # a speaker, '@narrator' or '@other'
+    emotion: str | None = None
+    device: str | None = None
 
 
 def _cast_action(job_id, action, **kw):
@@ -436,7 +448,7 @@ def _cast_action(job_id, action, **kw):
     try:
         return store.cast(job_id, action, **kw)
     except ValueError as e:
-        raise HTTPException(409 if 'Wait for' in str(e) else 400, str(e))
+        raise HTTPException(409 if 'Wait for' in str(e) or 'once the run' in str(e) else 400, str(e))
     except LLMError as e:
         raise HTTPException(502, str(e))
 
@@ -448,74 +460,162 @@ def get_cast(job_id: str):
 
 @app.put('/api/jobs/{job_id}/cast')
 def put_cast(job_id: str, req: CastEdit):
-    return _cast_action(job_id, 'save', narrator=req.narrator, dialogue=req.dialogue, voices=req.voices)
+    return _cast_action(job_id, 'save', accent=req.accent,
+                        narrator=req.narrator.model_dump() if req.narrator else None,
+                        other=req.other.model_dump() if req.other else None, speakers=req.speakers)
 
 
 @app.post('/api/jobs/{job_id}/cast/suggest')
 def suggest_cast(job_id: str, req: CastSuggest):
-    return _cast_action(job_id, 'suggest', redo_auto=req.redo_auto, ollama_url=req.ollama_url,
-                        ollama_model=req.ollama_model)
+    return _cast_action(job_id, 'suggest', ollama_url=req.ollama_url, ollama_model=req.ollama_model)
 
 
-class QwenPreviewRequest(BaseModel):
-    voice: str
-    text: str = Field(..., min_length=1, max_length=400)
-    emotion: str | None = None
-    device: str | None = None
+class CastDescribe(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)
+    ollama_url: str | None = Field(None, max_length=300)
+    ollama_model: str | None = Field(None, max_length=200)
 
 
-@app.post('/api/qwen/preview')
-def qwen_preview(req: QwenPreviewRequest):
-    """A Qwen3-TTS sample, cached on disk (the first one also loads the model, which takes a while)."""
-    import hashlib
-    from vibetome import emotion, tts_qwen
+@app.post('/api/jobs/{job_id}/cast/describe')
+def describe_cast(job_id: str, req: CastDescribe):
+    """Rewrite one character's voice description from the book (the LLM reads what the narration says about them)."""
+    return _cast_action(job_id, 'describe', name=req.name, ollama_url=req.ollama_url, ollama_model=req.ollama_model)
+
+
+@app.post('/api/jobs/{job_id}/cast/preview')
+def preview_cast(job_id: str, req: CastPreview):
+    """A voice's reference clip (the clip the run clones from). Creating a new one loads the
+    VoiceDesign model the first time, which takes a while."""
     if not _engines()['qwen']['available']:
         raise HTTPException(400, 'The Qwen3-TTS engine is not installed in this image')
+    if req.device and req.device not in {d['id'] for d in devices}:
+        raise HTTPException(400, f'Unknown device {req.device}')
+    path = _cast_action(job_id, 'preview', name=req.name, emotion=req.emotion, device=req.device)
+    return FileResponse(path, media_type='audio/wav')
+
+
+# ---------- connections: Audiobookshelf and OPDS ----------
+
+class AbsSettings(BaseModel):
+    url: str | None = Field(None, max_length=500)
+    api_key: str | None = Field(None, max_length=2000)   # None keeps the stored key, "" clears it
+    library_id: str | None = Field(None, max_length=200)
+    folder_id: str | None = Field(None, max_length=200)
+    include_epub: bool | None = None
+
+
+class OpdsSettings(BaseModel):
+    url: str | None = Field(None, max_length=500)
+    username: str | None = Field(None, max_length=200)
+    password: str | None = Field(None, max_length=500)   # None keeps the stored password, "" clears it
+
+
+class SettingsEdit(BaseModel):
+    abs: AbsSettings | None = None
+    opds: OpdsSettings | None = None
+
+
+@app.get('/api/settings')
+def get_settings():
+    from vibetome.web import settings as cfg
+    return cfg.public(cfg.load(DATA_DIR))
+
+
+@app.put('/api/settings')
+def put_settings(req: SettingsEdit):
+    from vibetome.web import settings as cfg
+    changes = {k: v.model_dump(exclude_unset=True) for k, v in (('abs', req.abs), ('opds', req.opds)) if v}
+    return cfg.public(cfg.update(DATA_DIR, changes))
+
+
+class AbsTest(BaseModel):
+    url: str | None = Field(None, max_length=500)
+    api_key: str | None = Field(None, max_length=2000)
+
+
+@app.post('/api/integrations/abs/test')
+def abs_test(req: AbsTest):
+    """Check a URL and key (or the saved ones) and list the book libraries with their folders."""
+    from vibetome.integrations import audiobookshelf as absmod
+    from vibetome.web import settings as cfg
+    saved = cfg.load(DATA_DIR)['abs']
     try:
-        voice = tts_qwen.check_voice(req.voice, allow_narrator=False)
+        client = absmod.Audiobookshelf(req.url or saved.get('url'), req.api_key or saved.get('api_key'))
+        return {'user': client.me(), 'libraries': client.libraries()}
+    except absmod.ABSError as e:
+        raise HTTPException(502 if e.status is None else 400, str(e))
+
+
+class AbsSend(BaseModel):
+    overwrite: bool = False
+    include_epub: bool | None = None
+
+
+@app.post('/api/jobs/{job_id}/abs')
+def send_to_abs(job_id: str, req: AbsSend):
+    _job_or_404(job_id)
+    try:
+        job = store.send_to_abs(job_id, overwrite=req.overwrite, include_epub=req.include_epub)
     except ValueError as e:
+        raise HTTPException(409, str(e))
+    return job | _extras(job)
+
+
+def _opds():
+    from vibetome.integrations import opds
+    from vibetome.web import settings as cfg
+    conf = cfg.load(DATA_DIR)['opds']
+    try:
+        return opds.OPDS(conf.get('url'), conf.get('username'), conf.get('password'))
+    except opds.OPDSError as e:
         raise HTTPException(400, str(e))
-    device = req.device or default_device
-    if device not in {d['id'] for d in devices}:
-        raise HTTPException(400, f'Unknown device {device}')
-    emap = emotion.EmotionMap.load(EMOTION_MAP if EMOTION_MAP.exists() else None)
-    span = {'type': 'dialogue', 'emotion': req.emotion or 'neutral', 'intensity': 0.7}
-    direction = tts_qwen.instruct(span, emap)
-    model = os.environ.get('VIBETOME_QWEN_MODEL') or tts_qwen.DEFAULT_MODEL
-    key = hashlib.sha1(json.dumps([model, voice, req.text, direction]).encode()).hexdigest()[:20]
-    cache = DATA_DIR / 'previews' / f'qwen-{key}.wav'
-    if not cache.exists():
-        import numpy as np
-        import soundfile
-        tts = tts_qwen.shared_tts(device)
-        audio = tts.generate([(req.text, voice, direction)])[0]
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        soundfile.write(cache, np.asarray(audio), tts.sample_rate, format='WAV')
-    return FileResponse(cache, media_type='audio/wav')
 
 
-@app.post('/api/preview')
-def preview(req: PreviewRequest):
-    """Synthesize a short sample. Runs in FastAPI's threadpool, alongside the job workers."""
-    if req.voice not in ALL_VOICES:
-        raise HTTPException(400, f'Unknown voice {req.voice}')
-    device = req.device or default_device
-    if device not in {d['id'] for d in devices}:
-        raise HTTPException(400, f'Unknown device {device}')
-    import numpy as np
-    import soundfile
-    from kokoro import KPipeline
-    import vibetome.core as core
-    with _preview_lock:
-        key = (req.voice[0], device)
-        if key not in _pipelines:
-            _pipelines[key] = KPipeline(lang_code=key[0], repo_id='hexgrad/Kokoro-82M', device=device)
-        segments = core.gen_audio_segments(_pipelines[key], req.text, req.voice, req.speed)
-    if not segments:
-        raise HTTPException(400, 'Nothing to say')
-    buf = io.BytesIO()
-    soundfile.write(buf, np.concatenate(segments), core.sample_rate, format='WAV')
-    return Response(buf.getvalue(), media_type='audio/wav')
+def _opds_call(fn):
+    from vibetome.integrations import opds
+    try:
+        return fn()
+    except opds.OPDSError as e:
+        raise HTTPException(502, str(e))
+
+
+@app.get('/api/opds/feed')
+def opds_feed(url: str | None = None):
+    client = _opds()
+    return _opds_call(lambda: client.feed(url))
+
+
+@app.get('/api/opds/search')
+def opds_search(q: str, url: str | None = None):
+    if not q.strip():
+        raise HTTPException(400, 'Type something to search for')
+    client = _opds()
+    return _opds_call(lambda: client.search(q.strip()[:200], url))
+
+
+@app.get('/api/opds/image')
+def opds_image(url: str):
+    """Cover thumbnails, fetched with the catalog's login (the browser doesn't have it)."""
+    client = _opds()
+    data, ctype, _, _ = _opds_call(lambda: client.fetch(url, max_bytes=5 << 20))
+    if not ctype.startswith('image/'):
+        raise HTTPException(415, 'Not an image')
+    return Response(data, media_type=ctype.split(';')[0], headers={'Cache-Control': 'private, max-age=86400'})
+
+
+class OpdsImport(BaseModel):
+    url: str = Field(..., max_length=2000)
+
+
+@app.post('/api/opds/import')
+def opds_import(req: OpdsImport):
+    """Download an EPUB from the catalog and create a book from it, as an upload would."""
+    client = _opds()
+    name, data = _opds_call(lambda: client.download(req.url, MAX_UPLOAD))
+    try:
+        return store.create_from_upload(name, data)
+    except Exception as e:
+        raise HTTPException(400, f'Could not read this epub: {e}')
 
 
 app.mount('/', StaticFiles(directory=STATIC_DIR, html=True), name='static')

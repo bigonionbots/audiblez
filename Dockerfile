@@ -1,7 +1,7 @@
 # VibeTome web UI with CUDA support.
 #   docker compose up -d --build      (see docker-compose.yml)
 # CPU-only build: docker build --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cpu -t vibetome .
-# Without the Qwen3-TTS engine (saves ~6 GB): --build-arg QWEN=0
+# Without the Qwen3-TTS engine (saves ~10 GB): --build-arg QWEN=0
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
@@ -26,10 +26,11 @@ RUN pip install "torch==${TORCH_VERSION}" --index-url "${TORCH_INDEX}" \
 
 WORKDIR /app
 
-# Install dependencies first with a stub package so code edits don't invalidate this layer.
-COPY pyproject.toml README.md ./
+# Install dependencies first with a stub package (and a stub README, which pyproject references)
+# so code and doc edits don't invalidate this layer or the model downloads below.
 # qwen-tts pins transformers 4.57.x, which Kokoro also works with.
-RUN mkdir vibetome && touch vibetome/__init__.py \
+COPY pyproject.toml ./
+RUN mkdir vibetome && touch vibetome/__init__.py README.md \
  && if [ "$QWEN" = "1" ]; then pip install ".[web,qwen]"; else pip install ".[web]"; fi \
  && rm -rf vibetome
 
@@ -42,14 +43,18 @@ RUN python -c "from huggingface_hub import snapshot_download; \
 snapshot_download('hexgrad/Kokoro-82M', allow_patterns=['config.json', 'kokoro-v1_0.pth', 'voices/*'])" \
  && chmod -R a+rwX /opt/hf
 
-# Qwen3-TTS CustomVoice (~4.3 GB) and the MMS word aligner for read-along timings (~1.2 GB).
-ARG QWEN_MODEL=Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
-ENV VIBETOME_QWEN_MODEL=${QWEN_MODEL}
+# Qwen3-TTS Base (cloning) and VoiceDesign (voices from descriptions), ~4.3 GB each, and the MMS
+# word aligner for read-along timings (~1.2 GB).
+ARG QWEN_BASE_MODEL=Qwen/Qwen3-TTS-12Hz-1.7B-Base
+ARG QWEN_DESIGN_MODEL=Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign
+ENV VIBETOME_QWEN_BASE_MODEL=${QWEN_BASE_MODEL} \
+    VIBETOME_QWEN_DESIGN_MODEL=${QWEN_DESIGN_MODEL}
 RUN if [ "$QWEN" = "1" ]; then \
-      python -c "from huggingface_hub import snapshot_download; snapshot_download('${QWEN_MODEL}')" \
+      python -c "from huggingface_hub import snapshot_download as d; d('${QWEN_BASE_MODEL}'); d('${QWEN_DESIGN_MODEL}')" \
    && python -c "import torchaudio; torchaudio.pipelines.MMS_FA.get_model(with_star=False)" \
    && chmod -R a+rwX /opt/hf /opt/torch; fi
 
+COPY README.md ./
 COPY vibetome ./vibetome
 RUN pip install --no-deps . \
  && python -c "import vibetome.web.app, pathlib; assert (pathlib.Path(vibetome.web.app.STATIC_DIR) / 'index.html').exists()"

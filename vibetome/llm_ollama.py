@@ -31,12 +31,18 @@ class LLMUnavailable(LLMError):
 class OllamaEngine:
     name = 'ollama'
 
-    def __init__(self, url=None, model=None, temperature=0.2, timeout=300, keep_alive="30m"):
+    # Ollama's default context can be as small as 2048-4096 tokens, and it silently drops the start
+    # of a longer prompt (the system prompt). Casting sends long speaker lists, so set it explicitly;
+    # one value for every call, because changing it makes Ollama reload the model.
+    NUM_CTX = 8192
+
+    def __init__(self, url=None, model=None, temperature=0.2, timeout=300, keep_alive="30m", num_ctx=NUM_CTX):
         self.url = (url or os.environ.get('OLLAMA_URL') or DEFAULT_URL).rstrip('/')
         self.model = model or os.environ.get('OLLAMA_MODEL') or DEFAULT_MODEL
         self.temperature = temperature
         self.timeout = timeout
         self.keep_alive = keep_alive
+        self.num_ctx = num_ctx
 
     def describe(self):
         return {'name': self.name, 'url': self.url, 'model': self.model, 'temperature': self.temperature}
@@ -80,7 +86,7 @@ class OllamaEngine:
             'format': schema,
             'stream': False,
             'keep_alive': self.keep_alive,
-            'options': {'temperature': self.temperature},
+            'options': {'temperature': self.temperature, 'num_ctx': self.num_ctx},
         })
         content = (resp.get('message') or {}).get('content')
         if not isinstance(content, str):

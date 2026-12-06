@@ -10,7 +10,10 @@
 <body>
 <header class="topbar">
   <div class="brand"><span class="logo">🎧</span> VibeTome <span class="sub">e-book → audiobook · <a href="https://github.com/bigonionbots/vibetome#credits" target="_blank" rel="noopener" title="Vibe-coded with an AI assistant; built on audiblez, with ideas from Alexandria">vibe-coded</a></span></div>
-  <div id="device" class="device-badge" title="Synthesis device">…</div>
+  <div class="top-actions">
+    <button type="button" class="btn ghost small" id="open-connections" title="Audiobookshelf and OPDS library settings">⚙ Connections</button>
+    <div id="device" class="device-badge" title="Synthesis device">…</div>
+  </div>
 </header>
 
 <div class="layout">
@@ -21,6 +24,7 @@
       <span class="dz-text"><strong>New audiobook</strong><br><small>Drop an .epub here or click to browse</small></span>
     </label>
     <div id="upload-status" class="upload-status" hidden></div>
+    <button type="button" class="btn library-btn" id="open-library" title="Browse your OPDS catalog (Calibre, Calibre-Web, …) and import a book">📚 Import from library</button>
     <h2 class="side-title">Books</h2>
     <ul id="job-list" class="job-list"></ul>
     <p id="job-list-empty" class="muted small">No books yet.</p>
@@ -37,6 +41,55 @@
     <section id="job-view" hidden></section>
   </main>
 </div>
+
+<dialog id="connections-dialog" class="side-dialog">
+  <div class="sd-head"><h2>Connections</h2><button type="button" class="btn ghost small" data-cn="close" aria-label="Close">✕</button></div>
+  <section class="sd-section">
+    <h3>Audiobookshelf</h3>
+    <p class="muted small">Finished books get a <b>Send to Audiobookshelf</b> button that uploads the <code>.m4b</code> into the library
+      below. Create an API key in Audiobookshelf (Settings → API Keys) for a user with the <b>upload</b> permission; replacing a
+      book that is already there also needs <b>update</b> and <b>delete</b>.</p>
+    <label class="field"><span>Server URL</span><input type="url" data-cn="abs-url" placeholder="http://192.168.1.10:13378" spellcheck="false"></label>
+    <label class="field"><span>API key <small class="muted" data-cn="abs-key-state"></small></span>
+      <input type="password" data-cn="abs-key" placeholder="paste to set or change" autocomplete="off"></label>
+    <div class="row-actions"><button type="button" class="btn small" data-cn="abs-test">Connect &amp; list libraries</button>
+      <span class="small muted" data-cn="abs-status"></span></div>
+    <label class="field"><span>Library and folder</span><select data-cn="abs-target"><option value="">(connect first)</option></select></label>
+    <label class="check small"><input type="checkbox" data-cn="abs-epub"> Also attach the read-along EPUB to the audiobook (large)</label>
+  </section>
+  <section class="sd-section">
+    <h3>OPDS library</h3>
+    <p class="muted small">Browse and import books from an OPDS catalog: Calibre's content server (<code>http://host:8080/opds</code>),
+      Calibre-Web or Calibre-Web-Automated (<code>http://host:8083/opds</code>), Kavita, and others.</p>
+    <label class="field"><span>Catalog URL</span><input type="url" data-cn="opds-url" placeholder="http://192.168.1.10:8083/opds" spellcheck="false"></label>
+    <div class="grid2">
+      <label class="field"><span>Username</span><input type="text" data-cn="opds-user" autocomplete="off" spellcheck="false"></label>
+      <label class="field"><span>Password <small class="muted" data-cn="opds-pass-state"></small></span>
+        <input type="password" data-cn="opds-pass" placeholder="set or change" autocomplete="off"></label>
+    </div>
+  </section>
+  <div class="sd-foot"><span class="small muted" data-cn="saved"></span>
+    <button type="button" class="btn primary small" data-cn="save">Save</button></div>
+</dialog>
+
+<dialog id="library-dialog" class="library-dialog">
+  <div class="sd-head">
+    <div><h2 data-lib="title">Library</h2><div class="small muted" data-lib="crumbs"></div></div>
+    <button type="button" class="btn ghost small" data-lib="close" aria-label="Close">✕</button>
+  </div>
+  <form class="lib-search" data-lib="search-form">
+    <button type="button" class="btn ghost small" data-lib="home" title="Catalog start">⌂</button>
+    <button type="button" class="btn ghost small" data-lib="back" title="Back">‹</button>
+    <input type="search" data-lib="q" placeholder="Search the catalog…">
+    <button type="submit" class="btn small">Search</button>
+  </form>
+  <div class="lib-body" data-lib="body"></div>
+  <div class="lib-foot">
+    <button type="button" class="btn ghost small" data-lib="prev">‹ Previous</button>
+    <span class="small muted" data-lib="status"></span>
+    <button type="button" class="btn ghost small" data-lib="next">Next ›</button>
+  </div>
+</dialog>
 
 <dialog id="text-dialog" class="text-dialog">
   <div class="td-head">
@@ -109,6 +162,11 @@
       </div>
     </div>
     <audio controls preload="none" class="player"></audio>
+    <div class="abs-row" hidden>
+      <button type="button" class="btn" data-act="abs-send">⇪ Send to Audiobookshelf</button>
+      <button type="button" class="btn danger small" data-act="abs-replace" hidden>Replace it</button>
+      <span class="small muted abs-status"></span>
+    </div>
     <div class="cache-row muted small" hidden>
       <span class="cache-info"></span>
       <button class="btn ghost small" data-act="free-space">Free up space</button>
@@ -158,6 +216,11 @@
             <option value="off">Off (audiobook only)</option>
           </select>
           <small class="muted readalong-hint"></small>
+          <select data-field="readalong-bitrate" title="Audio quality inside the read-along EPUB">
+            <option value="48k">Audio: balanced (48 kbps, about 3/4 the size)</option>
+            <option value="32k">Audio: compact (32 kbps, about half the size)</option>
+            <option value="64k">Audio: high (64 kbps)</option>
+          </select>
         </label>
       </div>
       <fieldset class="emotion-box">
@@ -190,26 +253,34 @@
       </fieldset>
       <fieldset class="cast-box" data-part="cast" hidden>
         <legend>Voices <span class="muted small">(Qwen3-TTS)</span></legend>
-        <p class="muted small">Each line is read in its character's voice, with a spoken direction made from its
-          emotion annotation (wording under <code>qwen:</code> in <code class="emotion-map-path">emotion_map.yaml</code>).
-          Changing a voice re-voices only the chapters where that character speaks.</p>
+        <p class="muted small">Every voice is designed from a description. For each emotion it gets a reference clip, and
+          every line is cloned from the clip of its annotated emotion, so a character sounds like the same person in every
+          mood. ▶ plays the clip the run will use; 🎲 tries a new take on the same description. Changing a voice re-voices
+          only the chapters where it speaks.</p>
         <div class="grid2">
-          <div class="field">
-            <span>Narrator</span>
-            <div class="voice-pick"><select data-cast="narrator"></select>
-              <button type="button" class="btn ghost small" data-act="cast-preview" data-role="narrator" title="Preview">▶</button></div>
-          </div>
-          <div class="field">
-            <span>Other characters</span>
-            <div class="voice-pick"><select data-cast="dialogue"></select>
-              <button type="button" class="btn ghost small" data-act="cast-preview" data-role="dialogue" title="Preview">▶</button></div>
-            <small class="muted">Anyone without a voice of their own below.</small>
-          </div>
+          <label class="field"><span>Accent (all voices)</span><input type="text" data-cast="accent" maxlength="120" spellcheck="false"></label>
+          <label class="field"><span>Preview emotion</span><select data-cast="preview-emotion"></select></label>
         </div>
-        <div class="cast-characters"></div>
+        <div class="voice-card" data-role="@narrator">
+          <div class="vc-head"><strong>Narrator</strong><span class="vc-actions">
+            <button type="button" class="btn ghost small" data-act="cast-preview" data-name="@narrator" title="Preview">▶</button>
+            <button type="button" class="btn ghost small" data-act="cast-reseed" data-name="@narrator" title="A new take on this description">🎲</button></span></div>
+          <textarea rows="2" maxlength="400" data-cast-desc="@narrator" spellcheck="false"></textarea>
+        </div>
+        <div class="voice-card" data-role="@other">
+          <div class="vc-head"><strong>Other characters</strong> <span class="muted small">anyone without a voice of their own</span><span class="vc-actions">
+            <button type="button" class="btn ghost small" data-act="cast-preview" data-name="@other" title="Preview">▶</button>
+            <button type="button" class="btn ghost small" data-act="cast-reseed" data-name="@other" title="A new take on this description">🎲</button></span></div>
+          <textarea rows="2" maxlength="400" data-cast-desc="@other" spellcheck="false"></textarea>
+        </div>
+        <div class="cast-filter">
+          <input type="search" data-cast="filter" placeholder="Filter speakers…">
+          <label class="check small"><input type="checkbox" data-cast="show-all"> Show all speakers</label>
+        </div>
+        <div class="cast-speakers"></div>
         <div class="cast-tools">
           <span class="muted small cast-hint"></span>
-          <button type="button" class="btn ghost small" data-act="cast-suggest" title="Ask the LLM for each character's gender and age, group names of the same character, and pick voices">✨ Pick voices for uncast characters</button>
+          <button type="button" class="btn ghost small" data-act="cast-suggest" title="Merge names of the same character, send non-characters to the 'other characters' voice, and describe each new character's voice">✨ Cast undecided speakers with the LLM</button>
         </div>
         <audio class="cast-audio" hidden></audio>
       </fieldset>

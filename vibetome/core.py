@@ -72,11 +72,12 @@ def set_espeak_library():
 def main(file_path, voice, pick_manually, speed, output_folder='.',
          max_chapters=None, max_sentences=None, selected_chapters=None, post_event=None, device=None, readalong=None,
          annotate=False, annotate_only=False, ollama_url=None, ollama_model=None, emotion_map=None,
-         annotations_path=None, llm_engine=None, chapter_numbers=None, engine='kokoro', qwen_model=None,
-         cast_path=None):
+         annotations_path=None, llm_engine=None, chapter_numbers=None, engine='kokoro', cast_path=None,
+         readalong_bitrate=None):
     """readalong: None, or 'word' / 'sentence' / 'paragraph' to also write <book>_readalong.epub
     (EPUB 3 Media Overlays) with that highlighting granularity. Word timings exist only for
-    English voices; other languages fall back to sentence highlighting.
+    English voices; other languages fall back to sentence highlighting. readalong_bitrate: AAC
+    bitrate of the audio inside it ('32k', '48k' (default) or '64k').
 
     annotate: run the emotion annotation pass (a local LLM via Ollama labels each paragraph's
     narration/dialogue spans) and render each span with its own voice blend, speed, gain and
@@ -86,12 +87,11 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
     llm_engine: an engine object to use instead of Ollama (see llm_ollama.py).
     chapter_numbers: 1-based numbers from the chapter table, to select chapters directly.
 
-    engine: 'kokoro' (fast; `voice` and `speed` apply) or 'qwen' (Qwen3-TTS: natural, directed
-    voices at about 1x real time; see tts_qwen.py). With 'qwen' each span is spoken by its
-    character's voice from the cast (<book>.cast.json, or cast_path) with a direction made from
-    its annotation; without annotations everything is read by the narrator, neutrally. Speakers
-    missing from the cast are given voices automatically (by the LLM, when annotating).
-    qwen_model: Hugging Face id of the CustomVoice model (default tts_qwen.DEFAULT_MODEL)."""
+    engine: 'kokoro' (fast; `voice` and `speed` apply) or 'qwen' (Qwen3-TTS: natural voices at
+    about 1x real time; see tts_qwen.py). With 'qwen' each line is cloned from a designed voice of
+    its character (cast in <book>.cast.json, or cast_path), using the reference clip of its
+    annotated emotion; without annotations the narrator reads everything. Undecided speakers are
+    cast automatically (by the LLM, when annotating). Reference clips live in <book>.voices/."""
     if engine not in ('kokoro', 'qwen'):
         raise ValueError(f"engine must be 'kokoro' or 'qwen', not {engine!r}")
     qwen = engine == 'qwen'
@@ -158,6 +158,8 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
             segment_chapters(file_path, selected_chapters)
         cast_file = Path(cast_path) if cast_path else tts_qwen.cast_path(output_folder, Path(file_path).stem)
         cast = prepare_cast(cast_file, store, llm_engine if annotate else None, ollama_url, ollama_model, annotate)
+        bank = tts_qwen.VoiceBank(cast_file.with_name(cast_file.name.replace('.cast.json', '.voices')), cast,
+                                  tts_qwen.qwen_settings(emap))
     texts = [c.extracted_text for c in selected_chapters]
 
     has_ffmpeg = shutil.which('ffmpeg') is not None
@@ -176,10 +178,24 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
     set_espeak_library()
     aligner = None
     if qwen:
-        print(f'Loading Qwen3-TTS ({qwen_model or tts_qwen.DEFAULT_MODEL}) on {device or "the default device"}...')
-        tts = tts_qwen.shared_tts(device, qwen_model, tts_qwen.language_for(language))
-        if readalong:
-            aligner = load_aligner(device)
+        lang = tts_qwen.language_for(language)
+        plan_qwen_chapters(selected_chapters, max_chapters, max_sentences, title, creator, filename, extension,
+                           output_folder, emap, cast, store, readalong)
+        needed = set()
+        for c in selected_chapters:
+            if getattr(c, 'qwen_needs_audio', False):
+                needed |= tts_qwen.references_needed(c.qwen_units)
+
+        def designer():
+            print(f'Loading Qwen3-TTS VoiceDesign on {device or "the default device"} to create reference clips...')
+            return tts_qwen.shared_model(device, 'design', lang)
+        if bank.ensure(designer, needed):
+            tts_qwen.release(device, 'design')  # make room for the cloning model
+        if needed:
+            print(f'Loading Qwen3-TTS Base on {device or "the default device"}...')
+            cloner = tts_qwen.shared_model(device, 'base', lang)
+            if readalong:
+                aligner = load_aligner(device)
     else:
         # device: None = auto (CUDA if available), or e.g. 'cpu', 'cuda', 'cuda:1'
         pipeline = KPipeline(lang_code=voice[0], repo_id='hexgrad/Kokoro-82M', device=device)  # a for american or b for british etc.
@@ -192,23 +208,11 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
         if max_chapters and i > max_chapters: break
         text = chapter.extracted_text
         xhtml_file_name = chapter.get_name().replace(' ', '_').replace('/', '_').replace('\\', '_')
-        wav_voice = f'qwen-{cast.narrator}' if qwen else voice
-        chapter_wav_path = Path(output_folder) / filename.replace(extension, f'_chapter_{i}_{wav_voice}_{xhtml_file_name}.wav')
+        chapter_wav_path = Path(output_folder) / filename.replace(extension, f'_chapter_{i}_{voice}_{xhtml_file_name}.wav')
         intro = f'{title} – {creator}.\n\n' if i == 1 else ''
-        if qwen:
-            # Fingerprinted by the planned lines (text, voice, direction, pauses), so cast and
-            # annotation edits only re-voice the chapters they actually change.
-            chapter_wav_path = chapter_wav_path.with_name(chapter_wav_path.stem + '.qwen.wav')
-            fingerprint_path = chapter_wav_path.with_suffix('.fingerprint')
-            chapter_ann = ann.chapter_spans(store, chapter.chapter_index + 1, chapter.emo_paragraphs) if store else \
-                [ann.merge_narration(p, ann.fallback_spans(p.spans)) for p in chapter.emo_paragraphs]
-            units = tts_qwen.plan_chapter(emap, cast, chapter.emo_paragraphs, chapter_ann, intro_text=intro or None,
-                                          max_units=max_sentences)
-            fingerprint = tts_qwen.chapter_fingerprint(units, tts.model_id)
-            if chapter_wav_path.exists() and not (fingerprint_path.exists()
-                                                  and fingerprint_path.read_text() == fingerprint):
-                print(f'Text, annotations or cast changed for chapter {i}, regenerating')
-                chapter_wav_path.unlink()
+        if qwen:  # planned (and stale audio removed) by plan_qwen_chapters
+            chapter_wav_path, fingerprint_path = chapter.qwen_wav, chapter.qwen_wav.with_suffix('.fingerprint')
+            units, fingerprint = chapter.qwen_units, chapter.qwen_fingerprint
         elif annotate:
             # Separate name so plain and annotated runs never reuse each other's audio, plus a
             # fingerprint of the annotations, map, voice and speed so edits trigger regeneration.
@@ -241,10 +245,10 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
         if qwen:
             timing = {'version': 1, 'digest': ra.blocks_digest(chapter.ra_blocks)} if readalong else None
             audio_segments = tts_qwen.synthesize_chapter(
-                tts, units, chapter.emo_paragraphs, timing=timing, aligner=aligner,
+                cloner, bank, units, chapter.emo_paragraphs, timing=timing, aligner=aligner,
                 on_progress=lambda n: advance_progress(stats, n, post_event))
-            voices = sorted({u['voice'] for u in units})
-            print(f'Chapter {i}: {len(units)} lines, voices: {", ".join(voices)}')
+            roles = sorted({u['role'].lstrip('@') for u in units})
+            print(f'Chapter {i}: {len(units)} lines, voices: {", ".join(roles)}')
         elif annotate:
             used = {}
             # With readalong, record timings too, in the same format readalong.synthesize_chapter uses.
@@ -291,7 +295,7 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
                 ra.build_epub(file_path,
                               [(zp, wav, ra.load_timing(tp)) for zp, wav, tp in readalong_chapters],
                               Path(output_folder) / filename.replace(extension, '_readalong.epub'),
-                              granularity=readalong,
+                              granularity=readalong, audio_bitrate=readalong_bitrate or ra.DEFAULT_AUDIO_BITRATE,
                               on_progress=(lambda done, total: post_event('CORE_BUILDING', step='epub', done=done,
                                                                           total=total)) if post_event else None)
             except Exception:
@@ -316,21 +320,48 @@ def segment_chapters(file_path, selected_chapters):
 
 
 def prepare_cast(cast_file, store, llm_engine=None, ollama_url=None, ollama_model=None, use_llm=False):
-    """Load the book's cast, give voices to annotated speakers it doesn't cover yet, save it."""
+    """Load the book's cast, decide annotated speakers it doesn't cover yet, save it."""
     from vibetome import tts_qwen
     cast = tts_qwen.load_cast(cast_file)
     speakers = tts_qwen.book_speakers(store) if store else []
-    if any(not cast.has(n) for n, _, _ in speakers):
+    if any(not cast.decided(n) for n, _, _ in speakers):
         llm = llm_engine
         if llm is None and use_llm:
             from vibetome.llm_ollama import OllamaEngine
             llm = OllamaEngine(url=ollama_url, model=ollama_model)
-        cast = tts_qwen.suggest_cast(cast, speakers, llm)
+        cast = tts_qwen.suggest_cast(cast, speakers, llm, store=store)
     tts_qwen.save_cast(cast_file, cast)
-    print(f'Cast ({cast_file.name}): narrator {cast.narrator}, other characters {cast.dialogue}')
-    for names, entry in cast.speakers.items():
-        print(f'  {names}: {entry["voice"]} ({entry.get("source", "user")})')
+    print(f'Cast ({cast_file.name}, {cast.accent}): {len(cast.characters)} characters with their own voice, '
+          f'{len(cast.map)} other names mapped')
+    for name, c in cast.characters.items():
+        print(f'  {name} ({c.get("source", "user")}): {c["description"]}')
     return cast
+
+
+def plan_qwen_chapters(chapters, max_chapters, max_sentences, title, creator, filename, extension, output_folder,
+                       emap, cast, store, readalong):
+    """Plan every selected chapter for Qwen before any model loads, so the reference clips they
+    need can all be made first. Sets chapter.qwen_wav / qwen_units / qwen_fingerprint /
+    qwen_needs_audio, and deletes audio whose fingerprint no longer matches."""
+    from vibetome import annotations as ann, tts_qwen
+    for i, chapter in enumerate(chapters, start=1):
+        if max_chapters and i > max_chapters:
+            break
+        xhtml_file_name = chapter.get_name().replace(' ', '_').replace('/', '_').replace('\\', '_')
+        wav = Path(output_folder) / filename.replace(extension, f'_chapter_{i}_qwen_{xhtml_file_name}.qwen.wav')
+        intro = f'{title} – {creator}.\n\n' if i == 1 else ''
+        spans = ann.chapter_spans(store, chapter.chapter_index + 1, chapter.emo_paragraphs) if store else \
+            [ann.merge_narration(p, ann.fallback_spans(p.spans)) for p in chapter.emo_paragraphs]
+        units = tts_qwen.plan_chapter(emap, cast, chapter.emo_paragraphs, spans, intro_text=intro or None,
+                                      max_units=max_sentences)
+        fingerprint = tts_qwen.chapter_fingerprint(units, tts_qwen.base_model_id())
+        fp_path = wav.with_suffix('.fingerprint')
+        if wav.exists() and not (fp_path.exists() and fp_path.read_text() == fingerprint):
+            print(f'Text, annotations or cast changed for chapter {i}, regenerating')
+            wav.unlink()
+        chapter.qwen_wav, chapter.qwen_units, chapter.qwen_fingerprint = wav, units, fingerprint
+        chapter.qwen_needs_audio = bool(units) and len(chapter.extracted_text.strip()) >= 10 and not (
+            wav.exists() and (not readalong or wav.with_suffix('.timing.json').exists()))
 
 
 ALIGNER_MIN_FREE_GB = 2.5

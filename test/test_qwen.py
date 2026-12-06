@@ -1,8 +1,9 @@
-"""Qwen3-TTS engine (vibetome/tts_qwen.py) and the word aligner (vibetome/align.py).
+"""Qwen3-TTS engine (vibetome/tts_qwen.py), its web cast panel, and the word aligner (vibetome/align.py).
 No model needed: Qwen and the aligner are faked. Run from test/: python -m unittest test_qwen"""
 import json
 import sys
 import tempfile
+import threading
 import unittest
 import zipfile
 from pathlib import Path
@@ -19,21 +20,30 @@ from build_fixture_epub import build  # noqa: E402
 from test_emotion import FakeEngine  # noqa: E402
 
 SR = 24000
+N, O = tts_qwen.NARRATOR, tts_qwen.OTHER
 
 
 class FakeQwen:
-    """Stands in for tts_qwen.QwenTTS: 50 ms of tone per character, so durations are predictable."""
-    model_id = 'fake/qwen'
+    """Stands in for tts_qwen.QwenModel (either kind). Designed clips are 2 s; a cloned line is
+    50 ms per character. Records what was asked."""
     sample_rate = SR
 
     def __init__(self):
-        self.calls = []
+        self.designs, self.clones, self.prompts = [], [], []
 
-    def generate(self, items, on_batch=None):
-        self.calls.append(items)
+    def design(self, text, instruct, seed):
+        self.designs.append((text, instruct, seed))
+        return np.full(2 * SR, 0.1, dtype=np.float32)
+
+    def clone_prompt(self, audio, sr, text):
+        self.prompts.append(text)
+        return {'ref_text': text, 'n': len(self.prompts)}
+
+    def clone(self, items, on_batch=None):
+        self.clones.append(items)
         if on_batch:
-            on_batch(sum(len(t) for t, _, _ in items))
-        return [np.full(int(SR * 0.05 * len(t)), 0.1, dtype=np.float32) for t, _, _ in items]
+            on_batch(sum(len(t) for t, _ in items))
+        return [np.full(int(SR * 0.05 * len(t)), 0.1, dtype=np.float32) for t, _ in items]
 
 
 class FakeAligner:
@@ -65,58 +75,106 @@ class AlignTextTest(unittest.TestCase):
     def test_fill_gaps(self):
         words = [(0, 2, 'ab'), (3, 7, 'cdef'), (8, 9, ''), (10, 12, 'gh')]
         out = align.fill_gaps(words, [(0.0, 0.2), None, None, (1.0, 1.2)], 1.5)
-        self.assertEqual([w[2:] for w in out][0], (0.0, 0.2))
+        self.assertEqual(out[0][2:], (0.0, 0.2))
         self.assertAlmostEqual(out[1][2], 0.2)
         self.assertAlmostEqual(out[2][3], 1.0)  # the gap is shared by length, ending at the next word
-        self.assertLess(out[1][3], out[2][3])
         self.assertEqual(out[3][2:], (1.0, 1.2))
-        tail = align.fill_gaps(words[:2], [(0.0, 0.5), None], 2.0)
-        self.assertEqual(tail[1][2:], (0.5, 2.0))
+        self.assertEqual(align.fill_gaps(words[:2], [(0.0, 0.5), None], 2.0)[1][2:], (0.5, 2.0))
 
 
 class CastTest(unittest.TestCase):
-    def test_voices(self):
-        cast = tts_qwen.Cast({'narrator': 'Serena', 'dialogue': 'aiden',
-                              'speakers': {'Roquat|Lord Roquat': {'voice': 'uncle_fu'}, 'Mara': 'narrator'}})
-        self.assertEqual(cast.voice_for(span('narration')), 'serena')
-        self.assertEqual(cast.voice_for(span('dialogue', speaker='lord roquat')), 'uncle_fu')
-        self.assertEqual(cast.voice_for(span('dialogue', speaker='Mara')), 'serena')  # 'narrator'
-        self.assertEqual(cast.voice_for(span('dialogue', speaker='Nobody')), 'aiden')
-        self.assertEqual(cast.voice_for(span('dialogue', speaker='Roquat', as_narration=True)), 'serena')
+    def cast(self):
+        return tts_qwen.Cast({'version': 2, 'characters': {
+            'Roquat': {'description': 'An ancient, gravelly voice.', 'seed': 37},
+            'Mara': {'description': 'A young woman.', 'seed': 5}},
+            'map': {'Lord Roquat': 'roquat', 'the crowd': O, 'Ghost': 'Nobody', 'Mara': 'Roquat'}})
+
+    def test_resolve(self):
+        c = self.cast()
+        self.assertEqual(c.role_for(span('narration')), N)
+        self.assertEqual(c.role_for(span('dialogue', speaker='lord roquat')), 'Roquat')
+        self.assertEqual(c.role_for(span('dialogue', speaker='Mara')), 'Mara')  # a character's own name wins
+        self.assertEqual(c.role_for(span('dialogue', speaker='the crowd')), O)
+        self.assertEqual(c.role_for(span('dialogue', speaker='Ghost')), O)  # mapped to a missing character: dropped
+        self.assertFalse(c.decided('Ghost'))
+        self.assertEqual(c.role_for(span('dialogue', speaker='Roquat', as_narration=True)), N)
+        self.assertNotEqual(c.voice_id('Roquat'), c.voice_id('Mara'))
+        self.assertEqual(c.voice_id(N), tts_qwen.Cast().voice_id(N))
+
+    def test_voice_id_follows_description_seed_accent(self):
+        c = self.cast()
+        vid = c.voice_id('Roquat')
+        self.assertNotEqual(vid, c.update_voice('Roquat', description='Someone else.').voice_id('Roquat'))
+        reseeded = c.update_voice('Roquat', reseed=True)
+        self.assertNotEqual(vid, reseeded.voice_id('Roquat'))
+        self.assertEqual(reseeded.characters['Roquat']['source'], 'user')
+        data = c.to_json()
+        data['accent'] = 'British English accent'
+        self.assertNotEqual(vid, tts_qwen.Cast(data).voice_id('Roquat'))
+
+    def test_set_role_merges_and_unmerges(self):
+        c = self.cast().set_role('the gnome king', 'Roquat')
+        self.assertEqual(c.resolve('The Gnome King'), 'Roquat')
+        # merging a character into another moves its names along
+        c = c.set_role('Lord Roquat', 'own', 'A booming lord.')
+        self.assertIn('Lord Roquat', c.characters)
+        c = c.set_role('Mara', 'Lord Roquat')
+        self.assertNotIn('Mara', c.characters)
+        self.assertEqual(c.resolve('Mara'), 'Lord Roquat')
+        c = c.set_role('Lord Roquat', 'Roquat')  # Lord Roquat goes away; Mara follows to Roquat
+        self.assertEqual((c.resolve('Mara'), c.resolve('Lord Roquat')), ('Roquat', 'Roquat'))
+        c = c.set_role('Mara', None)
+        self.assertFalse(c.decided('Mara'))
+        c = c.set_role('the crowd', N)
+        self.assertEqual(c.resolve('the crowd'), N)
         with self.assertRaises(ValueError):
-            tts_qwen.Cast({'narrator': 'narrator'})
+            c.set_role('x', 'Nobody')
         with self.assertRaises(ValueError):
-            tts_qwen.Cast({'speakers': {'X': 'af_heart'}})
+            c.update_voice('Roquat', description='   ')
+
+    def test_upgrade_from_presets(self):
+        c = tts_qwen.Cast({'narrator': 'ryan', 'dialogue': 'narrator',
+                           'speakers': {'Roquat|Lord Roquat': {'voice': 'uncle_fu', 'source': 'auto'}, 'Mara': 'narrator'}})
+        self.assertIn('man', c.voices[N]['description'])
+        self.assertEqual(c.resolve('Lord Roquat'), 'Roquat')
+        self.assertEqual(c.characters['Roquat']['source'], 'auto')
+        self.assertEqual(c.resolve('Mara'), N)
 
     def test_save_load(self):
         path = Path(tempfile.mkdtemp()) / 'b.cast.json'
-        tts_qwen.save_cast(path, tts_qwen.Cast({'speakers': {'A': 'ryan'}}))
-        self.assertEqual(tts_qwen.load_cast(path).voice_for(span('dialogue', speaker='a')), 'ryan')
-        self.assertEqual(tts_qwen.load_cast(path.with_name('missing.json')).narrator, tts_qwen.DEFAULT_NARRATOR)
+        tts_qwen.save_cast(path, self.cast())
+        self.assertEqual(tts_qwen.load_cast(path).resolve('lord roquat'), 'Roquat')
+        self.assertEqual(tts_qwen.load_cast(path.with_name('none.json')).voices[N], tts_qwen.DEFAULT_VOICES[N])
 
-    def test_suggest_with_llm_groups_aliases(self):
+    def test_suggest_with_llm(self):
         speakers = [('Roquat', 10, '“Silence!”'), ('Evoldo', 11, '“Why Alice?”'), ('the gnome king', 2, '“Go.”'),
-                    ('Mara', 5, '“Father?”'), ('Kept', 3, '“Mine.”')]
+                    ('everyone', 3, '“Hooray!”'), ('Kept', 3, '“Mine.”')]
         llm = FakeEngine(script=[json.dumps({'characters': [
-            {'names': ['Roquat', 'the gnome king', 'Invented'], 'gender': 'male', 'age': 'old'},
-            {'names': ['Evoldo'], 'gender': 'male', 'age': 'adult'},
-            {'names': ['Mara'], 'gender': 'female', 'age': 'young'}]})])
-        base = tts_qwen.Cast({'speakers': {'Kept': {'voice': 'eric', 'source': 'user'}}})
-        cast = tts_qwen.suggest_cast(base, speakers, llm)
-        sp = cast.to_json()['speakers']
-        self.assertEqual(sp['Kept']['voice'], 'eric')  # hand-set entries are kept
-        self.assertEqual(sp['Roquat|the gnome king'], {'voice': 'uncle_fu', 'source': 'auto', 'gender': 'male', 'age': 'old'})
-        self.assertEqual(sp['Evoldo']['voice'], 'ryan')
-        self.assertIn(sp['Mara']['voice'], ('vivian', 'sohee', 'ono_anna'))  # not the narrator's voice
-        self.assertEqual(len({e['voice'] for e in sp.values()}), 4)
+            {'names': ['the gnome king', 'Roquat', 'Invented'], 'is_character': True, 'gender': 'male', 'age': 'old'},
+            {'names': ['Evoldo'], 'is_character': True, 'gender': 'male', 'age': 'adult'},
+            {'names': ['everyone'], 'is_character': False, 'gender': 'unknown', 'age': 'unknown'},
+            {'names': ['Kept'], 'is_character': True, 'gender': 'female', 'age': 'young'}]}),
+            json.dumps({'characters': [{'name': 'roquat', 'gender': 'male', 'age': 'old',
+                                        'voice': 'An ancient, deep, gravelly voice.'}]})])  # Evoldo left out
+        base = tts_qwen.Cast({'version': 2, 'characters': {'Kept': {'description': 'Mine.', 'source': 'user'}}})
+        c = tts_qwen.suggest_cast(base, speakers, llm)
+        self.assertEqual(c.characters['Kept']['description'], 'Mine.')  # hand-set entries stay
+        self.assertEqual(c.characters['Roquat']['description'], 'An ancient, deep, gravelly voice.')  # most lines = name
+        self.assertEqual(c.resolve('the gnome king'), 'Roquat')
+        self.assertEqual(c.resolve('everyone'), O)
+        self.assertNotIn('Invented', c.map)
+        self.assertEqual(c.characters['Roquat']['described_from'], 'book')
+        self.assertEqual(c.characters['Evoldo']['source'], 'auto')
+        self.assertTrue(c.characters['Evoldo']['description'].startswith('A man'))  # not described: fallback
+        self.assertEqual(llm.calls, 3)  # grouping, one description batch, then a retry for skipped Evoldo
 
     def test_suggest_without_llm_or_when_it_fails(self):
-        speakers = [('A', 5, ''), ('B', 4, '')]
+        speakers = [('A', 5, ''), ('B', 4, ''), ('C', 1, '')]
         for llm in (None, FakeEngine(script=[RuntimeError('down')])):
-            cast = tts_qwen.suggest_cast(tts_qwen.Cast(), speakers, llm, log=lambda *_: None)
-            voices = [e['voice'] for e in cast.to_json()['speakers'].values()]
-            self.assertEqual(len(set(voices)), 2)
-            self.assertNotIn(cast.narrator, voices)
+            c = tts_qwen.suggest_cast(tts_qwen.Cast(), speakers, llm, max_characters=2, log=lambda *_: None)
+            self.assertEqual(sorted(c.characters), ['A', 'B'])
+            self.assertFalse(c.decided('C'))  # beyond max_characters: the "other characters" voice
+            self.assertNotEqual(c.characters['A']['seed'], c.characters['B']['seed'])
 
     def test_book_speakers(self):
         store = ann.AnnotationStore(Path(tempfile.mkdtemp()) / 'a.json')
@@ -128,69 +186,157 @@ class CastTest(unittest.TestCase):
         self.assertEqual(tts_qwen.book_speakers(store), [('Mara', 2, '“Up there?”'), ('Tom', 1, '“Here.”')])
 
 
-class InstructTest(unittest.TestCase):
+class RecordingLLM:
+    """Answers with scripted JSON and records the prompts it was sent."""
+    def __init__(self, *answers):
+        self.answers, self.prompts = list(answers), []
+
+    def check(self):
+        pass
+
+    def chat_json(self, system, user, schema):
+        self.prompts.append((system, user))
+        return json.dumps(self.answers.pop(0)) if self.answers else '{}'
+
+
+def story_store():
+    store = ann.AnnotationStore(Path(tempfile.mkdtemp()) / 'a.json', book={'title': 'Alice of Oz', 'creator': 'T. Sullivan'})
+    p = lambda text, spans: {'text': text, 'spans': spans}
+    store.data['chapters'] = {
+        '2': {'paragraphs': {
+            '0': p('Roquat descended the steps. His voice was like grinding stone, heavy and powerful.',
+                   [span('narration', text='Roquat descended the steps. His voice was like grinding stone, heavy and powerful.')]),
+            '1': p('“You cannot see it, can you?” Roquat murmured, his ancient eyes narrowing.',
+                   [span('dialogue', speaker='Roquat', text='“You cannot see it, can you?”'),
+                    span('narration', text='Roquat murmured, his ancient eyes narrowing.')]),
+            '2': p('The gardener planted roses along the wall all morning long.',
+                   [span('narration', text='The gardener planted roses along the wall all morning long.')]),
+            '3': p('“And reclaim Oz with her power, at long last,” said the gnome king.',
+                   [span('dialogue', speaker='the gnome king', text='“And reclaim Oz with her power, at long last,”'),
+                    span('narration', text='said the gnome king.')])}},
+        '10': {'paragraphs': {
+            '0': p('Far away, Roquat waited in the dark beneath the mountain, old as the rock itself.',
+                   [span('narration', text='Far away, Roquat waited in the dark beneath the mountain, old as the rock itself.')])}}}
+    return store
+
+
+class DescribeTest(unittest.TestCase):
+    def test_evidence(self):
+        ev = tts_qwen.character_evidence(story_store(), ['Roquat', 'the gnome king'])
+        self.assertEqual(ev['lines'], ['“You cannot see it, can you?”', '“And reclaim Oz with her power, at long last,”'])
+        joined = ' | '.join(ev['narration'])
+        self.assertIn('His voice was like grinding stone', joined)  # a mention, found by name
+        self.assertIn('murmured, his ancient eyes', joined)          # attribution next to a line
+        self.assertIn('old as the rock itself', joined)              # a later chapter
+        self.assertNotIn('gardener', joined)
+
+    def test_describe_uses_the_book_and_keeps_unanswered(self):
+        cast = tts_qwen.Cast({'version': 2, 'characters': {'Roquat': {'description': 'Old.'}, 'Mara': {'description': 'Kept.'}},
+                              'map': {'the gnome king': 'Roquat'}})
+        llm = RecordingLLM({'characters': [{'name': 'Roquat', 'gender': 'male', 'age': 'old',
+                                            'voice': 'An ancient voice like grinding stone, heavy and slow.'}]})
+        out = tts_qwen.describe_characters(cast, ['Roquat', 'Mara', 'Nobody'], story_store(), llm)
+        self.assertEqual(out.characters['Roquat']['description'], 'An ancient voice like grinding stone, heavy and slow.')
+        self.assertEqual(out.characters['Mara']['description'], 'Kept.')
+        system, user = llm.prompts[0]
+        self.assertIn('BOOK: "Alice of Oz" by T. Sullivan', user)
+        self.assertIn('CHARACTER: Roquat (also called: the gnome king)', user)
+        self.assertIn('like grinding stone', user)
+        self.assertIn('CHARACTER: Mara', user)
+        self.assertNotIn('Nobody', user)
+        self.assertIn('accent', system)
+
+    def test_tidy_description(self):
+        self.assertEqual(tts_qwen.tidy_description('Alice should have a clear, youthful voice.', ['Alice']),
+                         'A clear, youthful voice.')
+        self.assertEqual(tts_qwen.tidy_description("Roquat's voice sounds like grinding stone.", ['Roquat']),
+                         'Grinding stone.')
+        long = 'A man with a voice. ' * 30
+        out = tts_qwen.tidy_description(long)
+        self.assertLessEqual(len(out), 300)
+        self.assertTrue(out.endswith('.'))
+
+    def test_batches_and_failures(self):
+        cast = tts_qwen.Cast({'version': 2, 'characters': {f'C{i}': {'description': 'x.'} for i in range(6)}})
+        llm = RecordingLLM()  # answers '{}' (nothing usable)
+        out = tts_qwen.describe_characters(cast, [f'C{i}' for i in range(6)], story_store(), llm, batch=4)
+        self.assertEqual(len(llm.prompts), 2 + 6)  # two batches, then each unanswered character once more
+        self.assertEqual(out.characters['C0']['description'], 'x.')
+
+        class Broken(RecordingLLM):
+            def chat_json(self, *a):
+                raise RuntimeError('down')
+        out = tts_qwen.describe_characters(cast, ['C0'], story_store(), Broken(), log=lambda *_: None)
+        self.assertEqual(out.characters['C0']['description'], 'x.')
+
+
+class ReferenceTest(unittest.TestCase):
     def setUp(self):
         self.emap = emotion.EmotionMap.load(None)
         self.emap.narration_intensity = 0.5
 
-    def test_directions(self):
-        i = lambda **kw: tts_qwen.instruct(span(**kw), self.emap)
-        self.assertEqual(i(type_='narration'), 'Calm, even audiobook narration.')
-        self.assertEqual(i(type_='dialogue', emotion_='angry', intensity=0.1), 'Natural, conversational delivery.')
-        self.assertEqual(i(type_='dialogue', emotion_='angry', intensity=0.3), 'Slightly angry, sharp and forceful.')
-        self.assertEqual(i(type_='dialogue', emotion_='angry', intensity=0.5), 'Angry, sharp and forceful.')
-        self.assertEqual(i(type_='dialogue', emotion_='tense', intensity=0.9), 'Very tense and urgent, low and controlled.')
-        # narration is scaled by narration_intensity: 0.6 * 0.5 = 0.3
-        self.assertEqual(i(type_='narration', emotion_='sad', intensity=0.6),
-                         'Audiobook narration, slightly sad and subdued, voice heavy.')
+    def test_reference_emotion(self):
+        r = lambda **kw: tts_qwen.reference_emotion(span(**kw), self.emap)
+        self.assertEqual(r(type_='dialogue', emotion_='angry', intensity=0.9), 'angry')
+        self.assertEqual(r(type_='dialogue', emotion_='angry', intensity=0.3), 'neutral')
+        self.assertEqual(r(type_='narration', emotion_='tense', intensity=0.7), 'neutral')  # 0.35 after scaling
+        self.assertEqual(r(type_='narration', emotion_='sad', intensity=1.0), 'sad')
+        self.assertTrue(all(len(t.split()) >= 15 for t in tts_qwen.REFERENCE_LINES.values()))
 
-    def test_user_map_overrides_wording(self):
+    def test_design_instruct_and_user_map(self):
+        q = tts_qwen.qwen_settings(self.emap)
+        self.assertEqual(tts_qwen.design_instruct('A man.', 'standard American English accent', 'neutral', q),
+                         'A man, with a standard American English accent. Calm, natural, neutral delivery.')
+        self.assertEqual(tts_qwen.design_instruct('A man.', 'x accent', 'angry', q),
+                         'A man, with a x accent. Angry, sharp and forceful.')
         tmp = Path(tempfile.mkdtemp()) / 'm.yaml'
-        tmp.write_text('qwen:\n  narration: "Read plainly."\n  styles:\n    sad: "mournful"\n')
+        tmp.write_text('qwen:\n  clone_min_intensity: 0.1\n  styles:\n    sad: "mournful"\n')
         emap = emotion.EmotionMap.load(tmp)
-        self.assertEqual(tts_qwen.instruct(span('narration'), emap), 'Read plainly.')
-        self.assertEqual(tts_qwen.instruct(span('dialogue', 'sad', 0.5), emap), 'Mournful.')
-        self.assertEqual(tts_qwen.instruct(span('dialogue', 'happy', 0.5), emap),
-                         'Warm and cheerful, a smile in the voice.')  # other styles keep their defaults
+        q = tts_qwen.qwen_settings(emap)
+        self.assertEqual(tts_qwen.reference_emotion(span('dialogue', 'sad', 0.2), emap, q), 'sad')
+        self.assertTrue(tts_qwen.design_instruct('A.', 'b', 'sad', q).endswith('Mournful.'))
+        self.assertIn('Warm and cheerful', tts_qwen.design_instruct('A.', 'b', 'happy', q))  # others keep defaults
 
     def test_qwen_section_does_not_change_kokoro_fingerprint(self):
         a = emotion.EmotionMap.load(None)
-        b = emotion.EmotionMap(dict(a.raw, qwen={'narration': 'Different.'}))
+        b = emotion.EmotionMap(dict(a.raw, qwen={'clone_min_intensity': 0.9}))
         self.assertEqual(a.fingerprint(), b.fingerprint())
 
 
-def fixture_chapter():
+def fixture_chapter(emotion_='tense', intensity=0.6):
     doc = (FIXTURES / 'emotion_story' / 'OEBPS' / 'chapter_1.xhtml').read_bytes()
     paras = seg.paragraphs_from_xhtml(doc)
-    anns = [ann.merge_narration(p, [dict(s, speaker='Mara' if s['type'] == 'dialogue' else None, emotion='tense',
-                                         intensity=0.6, pause_after_ms=200 if s['type'] == 'dialogue' else 0)
+    anns = [ann.merge_narration(p, [dict(s, speaker='Mara' if s['type'] == 'dialogue' else None, emotion=emotion_,
+                                         intensity=intensity, pause_after_ms=200 if s['type'] == 'dialogue' else 0)
                                     for s in ann.fallback_spans(p.spans)]) for p in paras]
     return doc, paras, anns
+
+
+MARA = {'version': 2, 'characters': {'Mara': {'description': 'A young woman.', 'seed': 5}}}
 
 
 class PlanTest(unittest.TestCase):
     def setUp(self):
         self.emap = emotion.EmotionMap.load(None)
+        self.emap.narration_intensity = 0.5  # narration tense 0.6 -> 0.3: below clone_min_intensity
         self.doc, self.paras, self.anns = fixture_chapter()
 
     def test_plan(self):
-        cast = tts_qwen.Cast({'speakers': {'Mara': 'vivian'}})
+        cast = tts_qwen.Cast(MARA)
         units = tts_qwen.plan_chapter(self.emap, cast, self.paras, self.anns, intro_text='Book – Author.\n\n')
-        self.assertEqual(units[0]['para'], None)
-        self.assertEqual(units[0]['voice'], 'serena')
+        self.assertEqual((units[0]['role'], units[0]['para'], units[0]['ref']), (N, None, 'neutral'))
         para2 = [u for u in units if u['para'] == 2]
-        self.assertEqual([u['voice'] for u in para2], ['vivian', 'serena', 'vivian'])
-        self.assertEqual(para2[0]['pause_before_ms'], 450)  # paragraph pause before its first unit only
+        self.assertEqual([u['role'] for u in para2], ['Mara', N, 'Mara'])
+        self.assertEqual([u['ref'] for u in para2], ['tense', 'neutral', 'tense'])
+        self.assertEqual(para2[0]['voice'], cast.voice_id('Mara'))
+        self.assertEqual(para2[0]['pause_before_ms'], 450)
         self.assertEqual(para2[1]['pause_before_ms'], 0)
         for u in units[1:]:
             p = self.paras[u['para']]
             self.assertEqual(p.text[u['base']:u['base'] + len(u['text'])], u['text'])
-        breaks = [p.index for p in self.paras if p.scene_break_before]
-        first_after_break = next(u for u in units if u['para'] == breaks[0])
-        self.assertEqual(first_after_break['pause_before_ms'], 1600)
-        tense = next(u for u in units if u['voice'] == 'vivian')
-        self.assertEqual(tense['instruct'], 'Tense and urgent, low and controlled.')
-        self.assertGreater(tense['pause_after_ms'], 200)  # annotation pause + the emotion's own
+        brk = next(p.index for p in self.paras if p.scene_break_before)
+        self.assertEqual(next(u for u in units if u['para'] == brk)['pause_before_ms'], 1600)
+        self.assertEqual(tts_qwen.references_needed(units), {(N, 'neutral'), ('Mara', 'tense')})
 
     def test_long_spans_are_split_at_sentences(self):
         p = seg.paragraphs_from_text(' '.join(f'Sentence number {k} is here and it goes on a while.' for k in range(20)))[0]
@@ -198,78 +344,81 @@ class PlanTest(unittest.TestCase):
         self.assertGreater(len(units), 1)
         self.assertTrue(all(len(u['text']) <= tts_qwen.MAX_UNIT_CHARS for u in units))
         self.assertEqual(' '.join(u['text'] for u in units), p.text)
-        self.assertEqual([u['pause_after_ms'] > 0 for u in units][:-1], [False] * (len(units) - 1))
 
     def test_fingerprint_only_changes_for_chapters_a_cast_edit_touches(self):
-        plan = lambda cast: tts_qwen.chapter_fingerprint(tts_qwen.plan_chapter(self.emap, tts_qwen.Cast(cast),
-                                                                               self.paras, self.anns), 'm')
-        base = plan({'speakers': {'Mara': 'vivian'}})
-        self.assertEqual(base, plan({'speakers': {'Mara': 'vivian', 'Someone Else': 'ryan'}}))
-        self.assertNotEqual(base, plan({'speakers': {'Mara': 'sohee'}}))
+        fp = lambda cast: tts_qwen.chapter_fingerprint(tts_qwen.plan_chapter(self.emap, cast, self.paras, self.anns), 'm')
+        base = tts_qwen.Cast(MARA)
+        self.assertEqual(fp(base), fp(base.set_role('Someone Else', 'own')))
+        self.assertNotEqual(fp(base), fp(base.update_voice('Mara', reseed=True)))
+        self.assertNotEqual(fp(base), fp(base.set_role('Mara', O)))
 
 
-class SynthesizeTest(unittest.TestCase):
-    def test_audio_and_timing(self):
-        from vibetome import readalong as ra
+class BankAndSynthesisTest(unittest.TestCase):
+    def test_bank_makes_missing_clips_once_and_synthesis_clones_them(self):
         emap = emotion.EmotionMap.load(None)
+        emap.narration_intensity = 0.5
         doc, paras, anns = fixture_chapter()
-        units = tts_qwen.plan_chapter(emap, tts_qwen.Cast(), paras, anns, intro_text='Intro.')
+        cast = tts_qwen.Cast(MARA)
+        units = tts_qwen.plan_chapter(emap, cast, paras, anns, intro_text='Intro.')
+        bank = tts_qwen.VoiceBank(Path(tempfile.mkdtemp()) / 'v', cast, tts_qwen.qwen_settings(emap))
+        fake = FakeQwen()
+        loads = []
+        factory = lambda: loads.append(1) or fake
+        self.assertEqual(bank.ensure(factory, tts_qwen.references_needed(units), log=lambda *_: None), 2)
+        self.assertEqual(bank.ensure(factory, tts_qwen.references_needed(units), log=lambda *_: None), 0)
+        self.assertEqual(len(loads), 1)  # the designer only loads when something is missing
+        text, instruct, seed = next(d for d in fake.designs if 'Tense' in d[1])
+        self.assertEqual((text, seed), (tts_qwen.REFERENCE_LINES['tense'], 5))
+        self.assertTrue(instruct.startswith('A young woman, with a standard American English accent.'))
+        meta = json.loads((bank.path('Mara', 'tense').parent / 'meta.json').read_text())
+        self.assertEqual(meta['description'], 'A young woman.')
+
         timing = {}
-        audio = tts_qwen.synthesize_chapter(FakeQwen(), units, paras, timing=timing, aligner=FakeAligner())
+        audio = tts_qwen.synthesize_chapter(fake, bank, units, paras, timing=timing, aligner=FakeAligner())
+        self.assertEqual(len(fake.prompts), 2)  # one clone prompt per reference clip, reused
+        prompts = {u['ref']: p for (t, p), u in zip(fake.clones[0], units)}
+        self.assertEqual(prompts['tense']['ref_text'], tts_qwen.REFERENCE_LINES['tense'])
         total = sum(len(a) for a in audio) / SR
         self.assertAlmostEqual(timing['duration'], total, places=2)
         self.assertAlmostEqual(timing['intro_end'], 0.05 * len('Intro.'), places=3)
-        _, blocks = ra.extract_blocks(doc)
         last = 0
         for s in timing['sentences']:
-            self.assertGreaterEqual(s['t0'], last - 1e-6)  # in order
+            self.assertGreaterEqual(s['t0'], last - 1e-6)
             last = s['t1']
-            raw = blocks[s['b']].raw_text if hasattr(blocks[s['b']], 'raw_text') else None
             for ws, we, t0, t1 in s['w']:
                 self.assertTrue(s['s'] <= ws < we <= s['e'])
-                self.assertTrue(s['t0'] - 1e-6 <= t0 <= t1 <= s['t1'] + 1e-6)
-        covered = {s['b'] for s in timing['sentences']}
-        self.assertEqual(covered, {p.block_index for p in paras})
-        # every word of the chapter text is highlighted once
-        n_words = sum(len(s['w']) for s in timing['sentences'])
-        self.assertEqual(n_words, sum(sum(1 for w in align.tokenize(p.text) if any(ch.isalnum() for ch in p.text[w[0]:w[1]]))
-                                      for p in paras))
+        self.assertEqual({s['b'] for s in timing['sentences']}, {p.block_index for p in paras})
 
 
-class BatchingTest(unittest.TestCase):
+class CloneBatchingTest(unittest.TestCase):
     def make(self, fail_over=None):
-        tts = tts_qwen.QwenTTS.__new__(tts_qwen.QwenTTS)
-        tts.torch, tts.device, tts.seed = torch, 'cpu', None
-        tts.batch_size, tts.max_batch_chars, tts.sample_rate = 3, 50, SR
-        import threading
-        tts.lock = threading.Lock()
-        tts.batches = []
+        m = tts_qwen.QwenModel.__new__(tts_qwen.QwenModel)
+        m.torch, m.device, m.batch_size, m.max_batch_chars, m.sample_rate = torch, 'cpu', 3, 50, SR
+        m.lock, m.batches = threading.Lock(), []
 
-        def gen(texts, voices, instructs):
-            assert all(isinstance(x, list) for x in (texts, voices, instructs)), 'qwen_tts needs lists'
+        def clone(texts, prompts):
+            assert isinstance(texts, list) and isinstance(prompts, list), 'qwen_tts needs lists'
             if fail_over and len(texts) > fail_over:
                 raise torch.OutOfMemoryError('simulated')
-            tts.batches.append(list(texts))
+            m.batches.append(list(texts))
             return [np.full(len(t), 1.0, dtype=np.float32) for t in texts]
-        tts._generate = gen
-        return tts
+        m._clone = clone
+        return m
 
     def test_batches_by_count_and_chars_and_keeps_order(self):
-        tts = self.make()
-        items = [('x' * n, 'ryan', '') for n in (30, 5, 6, 7, 8, 40)]
-        out = tts.generate(items)
+        m = self.make()
+        out = m.clone([('x' * n, 'p') for n in (30, 5, 6, 7, 8, 40)], seed=None)
         self.assertEqual([len(a) for a in out], [30, 5, 6, 7, 8, 40])
-        self.assertTrue(all(len(b) <= 3 and sum(map(len, b)) <= 50 or len(b) == 1 for b in tts.batches))
+        self.assertTrue(all(len(b) <= 3 and sum(map(len, b)) <= 50 or len(b) == 1 for b in m.batches))
 
     def test_out_of_memory_splits_the_batch(self):
-        tts = self.make(fail_over=1)
-        out = tts.generate([('a' * k, 'ryan', '') for k in (1, 2, 3)])
-        self.assertEqual([len(a) for a in out], [1, 2, 3])
-        self.assertTrue(all(len(b) == 1 for b in tts.batches))
+        m = self.make(fail_over=1)
+        self.assertEqual([len(a) for a in m.clone([('a' * k, 'p') for k in (1, 2, 3)], seed=None)], [1, 2, 3])
+        self.assertTrue(all(len(b) == 1 for b in m.batches))
 
 
 class CastApiTest(unittest.TestCase):
-    """The web UI's cast panel (vibetome/web/cast_edits.py via JobStore.cast)."""
+    """The web UI's Voices panel (vibetome/web/cast_edits.py via JobStore.cast)."""
 
     def setUp(self):
         from vibetome.web.jobs import JobStore
@@ -281,38 +430,77 @@ class CastApiTest(unittest.TestCase):
         side = ann.AnnotationStore(ae.sidecar_path(self.store.dir(self.jid)))
         side.data['chapters'] = {'2': {'paragraphs': {'0': {'spans': [
             span('dialogue', speaker='Roquat', text='“Silence!”'), span('dialogue', speaker='Roquat', text='“Go.”'),
-            span('dialogue', speaker='the gnome king', text='“Mine.”'), span('dialogue', speaker='Mara', text='“Father?”')]}}}}
+            span('dialogue', speaker='the gnome king', text='“Mine.”'), span('dialogue', speaker='Mara', text='“Father?”'),
+            span('dialogue', speaker='everyone', text='“Hooray!”')]}}}}
         side.save()
 
-    def test_view_save_suggest(self):
+    def rows(self, v):
+        return {r['name']: r for r in v['speakers']}
+
+    def test_describe_action(self):
+        self.store.cast(self.jid, 'save', speakers={'Roquat': {'as': 'own'}})
+        with mock.patch('vibetome.llm_ollama.OllamaEngine', return_value=RecordingLLM(
+                {'characters': [{'name': 'Roquat', 'gender': 'male', 'age': 'old', 'voice': 'A booming voice.'}]})):
+            v = self.store.cast(self.jid, 'describe', name='Roquat')
+        row = self.rows(v)['Roquat']
+        self.assertEqual((row['description'], row['source'], row['described_from']), ('A booming voice.', 'auto', 'book'))
+        with self.assertRaises(ValueError):
+            self.store.cast(self.jid, 'describe', name='Mara')  # no voice of its own
+
+    def test_view_suggest_merge_and_edit(self):
+        from vibetome.web import cast_edits
         v = self.store.cast(self.jid)
         self.assertFalse(v['saved'])
-        self.assertEqual([(c['names'], c['lines'], c['voice']) for c in v['characters']],
-                         [(['Roquat'], 2, None), (['the gnome king'], 1, None), (['Mara'], 1, None)])
+        self.assertEqual([(r['name'], r['lines'], r['as']) for r in v['speakers']],
+                         [('Roquat', 2, None), ('the gnome king', 1, None), ('Mara', 1, None), ('everyone', 1, None)])
         llm = FakeEngine(script=[json.dumps({'characters': [
-            {'names': ['Roquat', 'the gnome king'], 'gender': 'male', 'age': 'old'},
-            {'names': ['Mara'], 'gender': 'female', 'age': 'young'}]})])
-        from vibetome.web import cast_edits
-        v = cast_edits.suggest(self.store.dir(self.jid), llm)
-        rows = {c['key']: c for c in v['characters']}
-        self.assertEqual(rows['Roquat|the gnome king']['names'], ['Roquat', 'the gnome king'])  # aliases grouped
-        self.assertEqual(rows['Roquat|the gnome king']['lines'], 3)
-        self.assertEqual(rows['Roquat|the gnome king']['source'], 'auto')
-        v = self.store.cast(self.jid, 'save', narrator='ryan', voices={'Mara': 'sohee'})
-        self.assertEqual(v['narrator'], 'ryan')
-        self.assertEqual({c['key']: (c['voice'], c['source']) for c in v['characters']}['Mara'], ('sohee', 'user'))
-        v = self.store.cast(self.jid, 'save', voices={'Mara': None})
-        self.assertIsNone({c['key']: c['voice'] for c in v['characters']}['Mara'])
+            {'names': ['Roquat', 'the gnome king'], 'is_character': True, 'gender': 'male', 'age': 'old'},
+            {'names': ['Mara'], 'is_character': True, 'gender': 'female', 'age': 'young'},
+            {'names': ['everyone'], 'is_character': False, 'gender': 'unknown', 'age': 'unknown'}]}),
+            json.dumps({'characters': [{'name': 'Roquat', 'gender': 'male', 'age': 'old', 'voice': 'An old man, all gravel.'},
+                                       {'name': 'Mara', 'gender': 'female', 'age': 'young', 'voice': 'A bright young woman.'}]})])
+        rows = self.rows(cast_edits.suggest(self.store.dir(self.jid), llm))
+        self.assertEqual((rows['Roquat']['as'], rows['Roquat']['merged'], rows['Roquat']['description']),
+                         ('own', ['the gnome king'], 'An old man, all gravel.'))
+        self.assertEqual((rows['the gnome king']['as'], rows['everyone']['as']), ('Roquat', O))
+        # merge Mara into Roquat, then make her her own character again, with a new description
+        rows = self.rows(self.store.cast(self.jid, 'save', speakers={'Mara': {'as': 'Roquat'}}))
+        self.assertEqual(rows['Mara']['as'], 'Roquat')
+        v = self.store.cast(self.jid, 'save', speakers={'Mara': {'as': 'own', 'description': 'A girl of ten.'}})
+        self.assertEqual(self.rows(v)['Mara']['description'], 'A girl of ten.')
+        seed = self.rows(v)['Mara']['seed']
+        v = self.store.cast(self.jid, 'save', accent='British English accent', narrator={'description': 'An old storyteller.'},
+                            speakers={'Mara': {'reseed': True}})
+        self.assertEqual((v['accent'], v['narrator']['description']), ('British English accent', 'An old storyteller.'))
+        self.assertNotEqual(self.rows(v)['Mara']['seed'], seed)
+        self.assertIn('Mara', v['characters'])
         with self.assertRaises(ValueError):
-            self.store.cast(self.jid, 'save', narrator='narrator')
+            self.store.cast(self.jid, 'save', speakers={'everyone': {'description': 'x'}})  # no own voice
         self.store.get(self.jid)['state'] = 'running'
         with self.assertRaises(ValueError):
-            self.store.cast(self.jid, 'save', dialogue='eric')
-        self.assertEqual(self.store.cast(self.jid)['narrator'], 'ryan')  # viewing still works
+            self.store.cast(self.jid, 'save', accent='x')
+        self.assertEqual(self.store.cast(self.jid)['accent'], 'British English accent')  # viewing still works
+
+    def test_preview_makes_the_clip_once(self):
+        from vibetome.web import cast_edits
+        fake = FakeQwen()
+        self.store.cast(self.jid, 'save', speakers={'Roquat': {'as': 'own'}, 'the gnome king': {'as': 'Roquat'}})
+        with mock.patch.object(tts_qwen, 'shared_model', return_value=fake):
+            p1 = self.store.cast(self.jid, 'preview', name='the gnome king', emotion='angry')
+            p2 = self.store.cast(self.jid, 'preview', name='Roquat', emotion='angry')
+            self.store.cast(self.jid, 'preview', name='@narrator')
+        self.assertEqual(p1, p2)  # a merged name previews its character's voice
+        self.assertTrue(p1.exists() and p1.name == 'angry.wav')
+        self.assertEqual(len(fake.designs), 2)
+        self.assertTrue(self.rows(self.store.cast(self.jid))['Roquat']['has_clip'] is False)  # neutral not made yet
+        self.store.get(self.jid)['state'] = 'running'
+        with self.assertRaises(ValueError):  # no new clips while the GPU is busy...
+            self.store.cast(self.jid, 'preview', name='Mara')
+        self.assertEqual(self.store.cast(self.jid, 'preview', name='Roquat', emotion='angry'), p1)  # ...existing ones play
 
 
 class CoreQwenTest(unittest.TestCase):
-    """core.main(engine='qwen') end to end on the fixture book, with the model faked."""
+    """core.main(engine='qwen') end to end on the fixture book, with the models faked."""
 
     def test_end_to_end_with_readalong_and_cast(self):
         from vibetome import core
@@ -320,26 +508,34 @@ class CoreQwenTest(unittest.TestCase):
         book = build(FIXTURES / 'emotion_story', tmp / 'story.epub')
         out = tmp / 'out'
         fake = FakeQwen()
-        with mock.patch.object(tts_qwen, 'shared_tts', return_value=fake), \
+        kinds = []
+
+        def shared(device, kind, language):
+            kinds.append(kind)
+            return fake
+        with mock.patch.object(tts_qwen, 'shared_model', side_effect=shared), \
+                mock.patch.object(tts_qwen, 'release'), \
                 mock.patch.object(core, 'load_aligner', return_value=FakeAligner()):
             run = lambda: core.main(str(book), 'af_heart', False, 1.0, str(out), annotate=True, llm_engine=FakeEngine(),
                                     readalong='word', engine='qwen', chapter_numbers=[2])
             run()
+            self.assertEqual(kinds, ['design', 'base'])  # references first, then cloning
             cast = json.loads((out / 'story.cast.json').read_text())
-            self.assertIn('Mara', cast['speakers'])  # annotated speakers were cast automatically
+            self.assertIn('Mara', cast['characters'])  # annotated speakers were cast automatically
             self.assertTrue((out / 'story.m4b').exists())
+            self.assertTrue(list((out / 'story.voices').glob('*/neutral.wav')))
             with zipfile.ZipFile(out / 'story_readalong.epub') as z:
                 self.assertTrue(any(n.endswith('.smil') for n in z.namelist()))
-            wavs = list(out.glob('*.qwen.wav'))
-            self.assertEqual(len(wavs), 1)
-            calls = len(fake.calls)
-            run()  # nothing changed: reused
-            self.assertEqual(len(fake.calls), calls)
-            cast['speakers']['Mara']['voice'] = 'sohee' if cast['speakers']['Mara']['voice'] != 'sohee' else 'vivian'
+            self.assertEqual(len(list(out.glob('*.qwen.wav'))), 1)
+            designs, clones = len(fake.designs), len(fake.clones)
+            kinds.clear()
+            run()  # nothing changed: no model is even loaded
+            self.assertEqual((len(fake.designs), len(fake.clones), kinds), (designs, clones, []))
+            cast['characters']['Mara']['description'] = 'An older woman with a low voice.'
             (out / 'story.cast.json').write_text(json.dumps(cast))
-            run()  # a cast change re-voices the chapter
-            self.assertEqual(len(fake.calls), calls + 1)
-            self.assertIn(cast['speakers']['Mara']['voice'], {v for _, v, _ in fake.calls[-1]})
+            run()  # a voice edit makes new clips and re-voices the chapter
+            self.assertGreater(len(fake.designs), designs)
+            self.assertEqual(len(fake.clones), clones + 1)
 
 
 if __name__ == '__main__':

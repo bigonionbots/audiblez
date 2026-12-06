@@ -10,11 +10,11 @@ original book with the audio built in, so reading apps highlight each word as it
 in Docker on an NVIDIA GPU, with a CLI for scripting.
 
 - **Two voice engines.** [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) is fast: a whole book in well under
-  an hour. [Qwen3-TTS](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) sounds far more natural and
+  an hour. [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) sounds far more natural and
   gives each character their own voice, at about 1× real time (a 12-hour book takes about 12 hours).
 - **Emotion annotation.** A local LLM ([Ollama](https://ollama.com)) labels each paragraph's narration and
   dialogue with a speaker, an emotion, an intensity and a pause. Kokoro renders that with voice blends, speed and
-  pauses; Qwen3-TTS gets a spoken direction per line ("Very tense and urgent, low and controlled.").
+  pauses; Qwen3-TTS clones each line from a reference clip of the character's voice in that emotion.
 - **Editors in the browser.** Read and fix each section's text before generating, review and correct the emotion
   annotations, and cast a voice for every character. Every edit can be reverted, and a re-run only regenerates the
   chapters you changed.
@@ -22,7 +22,7 @@ in Docker on an NVIDIA GPU, with a CLI for scripting.
 ## Quick start (Docker, NVIDIA GPU)
 
 You need Docker with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
-The image bakes in Kokoro, Qwen3-TTS (~4.3 GB) and the word aligner (~1.2 GB), so it runs offline.
+The image bakes in Kokoro, Qwen3-TTS Base and VoiceDesign (~4.3 GB each) and the word aligner (~1.2 GB), so it runs offline.
 
 ```bash
 docker compose up -d --build
@@ -42,12 +42,12 @@ The web UI has no authentication. Don't expose it to the internet without a reve
 | `VIBETOME_KEEP_WAVS` | `0` (`1` in `docker-compose.yml`) | keep each chapter's audio after the `.m4b` is built, so a re-run only regenerates changed chapters (about 170 MB per hour of audio). **Free up space** on a finished book deletes it |
 | `VIBETOME_MAX_UPLOAD_MB` | `200` | upload size limit |
 | `VIBETOME_DATA_DIR` | `/data` | where books, job state and outputs are stored |
-| `VIBETOME_QWEN_MODEL` | `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` | the Qwen3-TTS model (baked in at build time: `--build-arg QWEN_MODEL=…`) |
+| `VIBETOME_QWEN_BASE_MODEL` / `VIBETOME_QWEN_DESIGN_MODEL` | `Qwen/Qwen3-TTS-12Hz-1.7B-Base` / `…-VoiceDesign` | the Qwen3-TTS models (baked in at build time: `--build-arg QWEN_BASE_MODEL=…`) |
 | `OLLAMA_URL` / `OLLAMA_MODEL` | `http://ollama:11434` / `qwen2.5:7b-instruct` | the LLM for emotion annotation and casting |
 
 With several GPUs, each book has a **Device** setting. Books on different GPUs run in parallel; books on the same
-GPU queue. Qwen3-TTS needs about 5 GB of GPU memory plus 1.2 GB for the word aligner, so give it a GPU that isn't
-also running the LLM. Build without Qwen (about 6 GB smaller): `--build-arg QWEN=0`. CPU-only image:
+GPU queue. Qwen3-TTS needs about 5 GB of GPU memory (its two models are loaded one after the other) plus 1.2 GB for the
+word aligner, which moves to the CPU when the GPU is short. Build without Qwen (about 10 GB smaller): `--build-arg QWEN=0`. CPU-only image:
 `docker build --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cpu -t vibetome .` and drop the `deploy:` blocks.
 
 Without Docker: `pip install ".[web,qwen]"` (torchaudio from the same index as your torch), then `vibetome-web`.
@@ -59,24 +59,59 @@ language: `a` US English, `b` UK English, `e` Spanish, `f` French, `h` Hindi, `i
 Brazilian Portuguese, `z` Mandarin; see [Kokoro's voice list](https://huggingface.co/hexgrad/Kokoro-82M/blob/main/VOICES.md)).
 It takes a speed from 0.5× to 2×.
 
-**Qwen3-TTS** reads every line in its speaker's voice from the book's **cast**, with a direction made from the
-line's annotation. The cast uses Qwen's nine built-in voices (Ryan and Aiden are native English speakers; the
-others are Chinese, Japanese and Korean voices that also speak English). In the web UI the **Voices** panel lists
-every character found by emotion annotation, with a ▶ preview using one of their lines. A run picks voices for
-characters that don't have one yet: the LLM groups names of the same character ("Roquat", "Lord Roquat", "the
-gnome king") and guesses gender and age. Change any of them; changing a voice re-voices only the chapters where
-that character speaks. Without annotation, the narrator reads everything.
+**Qwen3-TTS** gives every character a voice of their own, designed from a written description, and keeps it
+consistent with emotion: for each voice, Qwen's *VoiceDesign* model speaks one reference line per emotion (same
+description, same seed, so the same person in different moods), and every line of the book is then *cloned* by
+Qwen's *Base* model from the reference clip matching its annotated emotion. The narrator stays on the neutral clip
+unless the narration is strongly emotional (see `narration_intensity` and `qwen.clone_min_intensity`).
 
-The cast is stored as `<book>.cast.json` next to the audio and can be hand-edited:
+In the web UI the **Voices** panel holds the book's cast:
+
+- the **accent** for every voice (default "standard American English accent"), the **narrator** and the
+  **other characters** voice (for anyone without a voice of their own), each with an editable description;
+- every speaker name found by emotion annotation, with its line count and a **Speaks as** choice: its *own voice*
+  (with a description), the *same voice as* an existing character (to merge duplicates like "Lord Roquat" into
+  "Roquat"), the *other characters* voice or the *narrator* (for names that aren't real characters), or
+  *undecided* (the next run decides);
+- ▶ plays the reference clip a run will clone from (pick the emotion to preview), and 🎲 tries a new take on the
+  same description.
+
+A run casts undecided speakers automatically, in two LLM steps: first it merges names of the same character and
+sends non-characters to the other-characters voice; then it describes each new character's voice (up to 40, by
+line count) from what the book says about them: the narration around their lines, sentences that mention them
+(and the ones right after, which often describe them as "he" or "she"), several of their lines, and the book's
+title. Descriptions reuse the author's own words where they can. ✨ next to a character redoes its description.
+Changing a voice re-voices only the chapters where it speaks. The cast is `<book>.cast.json` and the clips are in
+`<book>.voices/`, both next to the audio:
 
 ```json
-{"narrator": "serena", "dialogue": "aiden",
- "speakers": {"Roquat|Lord Roquat|the gnome king": {"voice": "uncle_fu", "source": "user"},
-              "Evoldo": {"voice": "ryan", "source": "auto", "gender": "male", "age": "adult"}}}
+{"version": 2, "accent": "standard American English accent",
+ "narrator": {"description": "A warm, clear female voice in her late thirties; a rich, measured audiobook narrator.", "seed": 11},
+ "other": {"description": "An adult man with a plain, neutral, friendly voice.", "seed": 41},
+ "characters": {"Roquat": {"description": "An ancient, deep, gravelly voice; slow and commanding.", "seed": 37, "source": "auto"}},
+ "map": {"Lord Roquat": "Roquat", "the gnome king": "Roquat", "everyone": "@other"}}
 ```
 
 Qwen3-TTS has no word timings of its own, so for read-along EPUBs each line is aligned to its text with
 torchaudio's MMS forced aligner, which adds a fraction of a second per line.
+
+## Connections: Audiobookshelf and OPDS
+
+**⚙ Connections** (top right) stores, in `data/settings.json` (owner-only; secrets are never sent back to the
+browser):
+
+- **Audiobookshelf**: server URL, an API key (Audiobookshelf → Settings → API Keys) for a user with the *upload*
+  permission, and the library and folder to use. Finished books then get **⇪ Send to Audiobookshelf**, which uploads
+  the `.m4b` (filed under author / series / title, the series read from the EPUB) in the background and asks for a
+  library scan. A book that is already there can be **replaced** (needs *update* and *delete* too). Attaching the
+  read-along EPUB is optional and off by default.
+- **OPDS library**: a catalog URL and login, e.g. Calibre's content server (`http://host:8080/opds`) or
+  Calibre-Web / Calibre-Web-Automated (`http://host:8083/opds`). **📚 Import from library** in the sidebar browses
+  and searches it and imports a book with one click. Only links on that server are followed.
+
+Audiobookshelf's reader doesn't play read-along EPUBs (its issue #3084); use Readest, Thorium, Apple Books or
+BookFusion for that. Tools that sync positions between audiobooks and ebooks, such as
+[BookBridge](https://github.com/cporcellijr/bookbridge), can use the `.m4b` with your library's original EPUB.
 
 ## Read-along EPUBs
 
@@ -84,7 +119,8 @@ Each book can also produce a copy of the original e-book with EPUB 3 Media Overl
 (Thorium, Apple Books, BookFusion, …) highlight the text as it is read. The speech is generated from the book's
 own text, so no separate alignment tool (such as Storyteller) is needed. Choose **word** highlighting (default),
 **paragraph**, or off. Kokoro's word timings exist only for English voices; other Kokoro languages highlight by
-sentence. CLI: `--readalong word|sentence|paragraph`.
+sentence. The audio inside is AAC at 48 kbps by default (about 3/4 the size of 64k); choose 32k for about half, or
+64k. CLI: `--readalong word|sentence|paragraph`, `--readalong-bitrate 32k|48k|64k`.
 
 ## Editing before you generate
 
@@ -117,7 +153,7 @@ vibetome book.epub -c --annotate -r word --engine qwen   # Qwen3-TTS with a cast
 | `--ollama-url` / `--ollama-model` | server and model (defaults: `$OLLAMA_URL` / `$OLLAMA_MODEL`, else `http://localhost:11434` and `qwen2.5:7b-instruct`) |
 | `--emotion-map FILE` | YAML or JSON emotion map (see below) |
 | `--annotations FILE` | sidecar path (default `<output>/<book>.annotations.json`) |
-| `--engine kokoro\|qwen`, `--cast FILE`, `--qwen-model ID` | voice engine; Qwen cast file (default `<output>/<book>.cast.json`) |
+| `--engine kokoro\|qwen`, `--cast FILE` | voice engine; Qwen cast file (default `<output>/<book>.cast.json`) |
 | `--chapters 3,5-7` | only these chapters (numbers from the `#` column of the chapter table) |
 
 **The annotation file** (`<book>.annotations.json`) is keyed by chapter number and paragraph index and stores a
@@ -143,7 +179,8 @@ from `neutral`:
 - gain = neutral.gain + (emotion.gain − neutral.gain) × intensity
 - voice = base voice blended with the emotion's `voices` by `mix × intensity`
 
-For Qwen3-TTS, the `qwen:` section words the directions, and the pauses above still apply:
+For Qwen3-TTS, the `qwen:` section sets how each emotion's reference clip is delivered and from which intensity a
+line uses it; the pauses above still apply:
 
 ```yaml
 narrator_voice: af_heart              # Kokoro: null = the voice picked with -v / in the UI
@@ -158,7 +195,7 @@ emotions:
   whisper: {speed: 0.90, pause_ms: 200, gain: 0.60}
 
 qwen:
-  narration: "Calm, even audiobook narration."
+  clone_min_intensity: 0.45           # below this (narration scaled by narration_intensity) lines use the neutral clip
   styles:
     sad: "sad and subdued, voice heavy"
 ```
@@ -185,8 +222,8 @@ VibeTome is a vibe-coded project: designed by a human, written almost entirely b
   started as a fork of it, and its e-book parsing, chapter detection, Kokoro pipeline and `.m4b` assembly are
   still at the core. Thank you!
 - **[Alexandria Audiobook Generator](https://github.com/Finrandojin/alexandria-audiobook)** by Finrandojin (MIT).
-  Hearing what Qwen3-TTS can do there, with per-line voice directions and a voice per character, is what led to
-  VibeTome's Qwen3-TTS engine and cast. No code was copied; the ideas were.
+  Hearing what Qwen3-TTS can do there, with a voice per character and voices designed from descriptions then
+  cloned (its "personas"), is what led to VibeTome's Qwen3-TTS engine and cast. No code was copied; the ideas were.
 - [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) by hexgrad (Apache 2.0),
   [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) by the Qwen team (Apache 2.0),
   [MMS](https://ai.meta.com/blog/multilingual-model-speech-recognition/) forced alignment via torchaudio, and

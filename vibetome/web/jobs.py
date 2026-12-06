@@ -74,6 +74,22 @@ class _ThreadTee:
 _tee = None
 
 
+def book_series(epub_path):
+    """The series name from an EPUB's metadata (calibre:series, or EPUB 3 belongs-to-collection), or None."""
+    import zipfile
+    from lxml import etree
+    try:
+        with zipfile.ZipFile(epub_path) as z:
+            container = etree.fromstring(z.read('META-INF/container.xml'))
+            opf_path = container.xpath('//*[local-name()="rootfile"]/@full-path')[0]
+            opf = etree.fromstring(z.read(opf_path))
+        found = opf.xpath('//*[local-name()="meta"][@name="calibre:series"]/@content') or \
+            opf.xpath('//*[local-name()="meta"][@property="belongs-to-collection"]/text()')
+        return found[0].strip() or None if found else None
+    except Exception:
+        return None
+
+
 def _install_tee():
     global _tee
     if _tee is None:
@@ -85,7 +101,8 @@ def _install_tee():
 class JobStore:
     def __init__(self, data_dir, devices, default_device, keep_wavs=False, emotion_map=None):
         """devices: list of device ids such as ['cuda:0', 'cuda:1', 'cpu']."""
-        self.root = Path(data_dir) / 'jobs'
+        self.data_dir = Path(data_dir)
+        self.root = self.data_dir / 'jobs'
         self.root.mkdir(parents=True, exist_ok=True)
         self.keep_wavs = keep_wavs
         self.emotion_map = emotion_map  # path to the user's emotion_map.yaml, or None for defaults
@@ -123,6 +140,9 @@ class JobStore:
                 continue
             self.jobs[job['id']] = job
             loaded.append(job)
+            if (job.get('abs') or {}).get('state') == 'uploading':  # the process stopped mid-upload
+                job['abs'].update(state='failed', message='Interrupted by a restart; send it again')
+                self.save(job)
         # Re-queue interrupted work in its original order.
         for job in sorted(loaded, key=lambda j: j.get('queued_at') or 0):
             if job['state'] in ACTIVE_STATES:
@@ -231,7 +251,7 @@ class JobStore:
         return job
 
     def start(self, job_id, voice, speed, chapter_indexes, device=None, readalong='word', annotation=None,
-              engine='kokoro'):
+              engine='kokoro', readalong_bitrate='48k'):
         """annotation: None, or {'annotate': bool, 'annotate_only': bool, 'ollama_url': str, 'ollama_model': str}.
         engine: 'kokoro' or 'qwen' (Qwen3-TTS; voices come from the book's cast)."""
         if engine not in ('kokoro', 'qwen'):
@@ -256,6 +276,7 @@ class JobStore:
                        ollama_url=annotation.get('ollama_url') or None, ollama_model=annotation.get('ollama_model') or None,
                        annotation=None, building=None)
             job.update(voice=voice, speed=speed, device=device, readalong=readalong or None, epub_size=None, engine=engine,
+                       readalong_bitrate=readalong_bitrate,
                        state='queued', message='', progress=0, eta=None,
                        processed_chars=0, queued_at=time.time(), started_at=None, finished_at=None,
                        output_size=None,
@@ -375,23 +396,36 @@ class JobStore:
     # ---------- Qwen3-TTS cast ----------
 
     def cast(self, job_id, action='view', **kw):
-        """action: 'view', 'save' (narrator, dialogue, voices) or 'suggest' (redo_auto). Changes are
-        refused while the job runs; they apply to the next run."""
+        """action: 'view', 'save' (accent, narrator, other, speakers), 'suggest', 'describe' (name) or 'preview' (name,
+        emotion, device; returns a clip path). Changes are refused while the job runs; they apply to
+        the next run. Previews of clips that don't exist yet are refused too (the GPU is busy)."""
         from vibetome.web import cast_edits
         with self.lock:
             job = self.get(job_id)
-            if action != 'view' and job['state'] in ACTIVE_STATES:
-                raise ValueError('Wait for the job to finish (or cancel it) before changing the cast')
-        job_dir = self.dir(job_id)
+            active = job['state'] in ACTIVE_STATES
+        if action not in ('view', 'preview') and active:
+            raise ValueError('Wait for the job to finish (or cancel it) before changing the cast')
+        job_dir, emap = self.dir(job_id), self.emotion_map
         if action == 'view':
-            return cast_edits.view(job_dir)
+            return cast_edits.view(job_dir, emap)
         if action == 'save':
-            return cast_edits.save(job_dir, kw.get('narrator'), kw.get('dialogue'), kw.get('voices'))
-        if action == 'suggest':
+            return cast_edits.save(job_dir, kw.get('accent'), kw.get('narrator'), kw.get('other'),
+                                   kw.get('speakers'), emap)
+        if action in ('suggest', 'describe'):
             from vibetome.llm_ollama import OllamaEngine
             llm = OllamaEngine(url=kw.get('ollama_url') or job.get('ollama_url'),
                                model=kw.get('ollama_model') or job.get('ollama_model'))
-            return cast_edits.suggest(job_dir, llm, redo_auto=kw.get('redo_auto', False))
+            if action == 'describe':
+                return cast_edits.describe(job_dir, kw['name'], llm, emap)
+            return cast_edits.suggest(job_dir, llm, emap)
+        if action == 'preview':
+            from vibetome import tts_qwen
+
+            def designer():
+                if active:
+                    raise ValueError('This voice has no clip yet; preview it once the run is over')
+                return tts_qwen.shared_model(kw.get('device') or self.default_device, 'design')
+            return cast_edits.preview_clip(job_dir, kw['name'], kw.get('emotion'), designer, emap)
         raise ValueError(f'Unknown action {action}')
 
     # ---------- per-chapter audio cache ----------
@@ -402,6 +436,61 @@ class JobStore:
 
     def cache_size(self, job_id):
         return sum(f.stat().st_size for f in self.cache_files(job_id))
+
+    # ---------- Audiobookshelf ----------
+
+    def send_to_abs(self, job_id, overwrite=False, include_epub=None):
+        """Upload a finished book's .m4b (and optionally its read-along EPUB) to the Audiobookshelf
+        library chosen in Connections, in a background thread. Progress and the outcome are in
+        job['abs']: {'state': 'uploading'|'done'|'conflict'|'failed', 'progress', 'message', ...}."""
+        from vibetome.web import settings as cfg
+        conf = cfg.load(self.data_dir)['abs']
+        if not (conf.get('url') and conf.get('api_key') and conf.get('library_id') and conf.get('folder_id')):
+            raise ValueError('Set up Audiobookshelf (URL, API key and library) in Connections first')
+        include_epub = conf.get('include_epub', False) if include_epub is None else include_epub
+        with self.lock:
+            job = self.get(job_id)
+            out = self.dir(job_id) / 'out'
+            if job['state'] != 'done' or not (out / 'book.m4b').exists():
+                raise ValueError('Only a finished audiobook can be sent')
+            if (job.get('abs') or {}).get('state') == 'uploading':
+                raise ValueError('It is already being sent')
+            job['abs'] = {'state': 'uploading', 'progress': 0, 'message': 'Connecting…', 'started_at': time.time()}
+        threading.Thread(target=self._abs_upload, args=(job, conf, overwrite, include_epub),
+                         name=f'abs-upload-{job_id}', daemon=True).start()
+        return job
+
+    def _abs_upload(self, job, conf, overwrite, include_epub):
+        from vibetome.integrations import audiobookshelf as absmod
+        out = self.dir(job['id']) / 'out'
+        state = job['abs']
+        try:
+            client = absmod.Audiobookshelf(conf['url'], conf['api_key'])
+            title = absmod.safe_name(job.get('title'), 'Untitled')
+            files = [(f'{title}.m4b', out / 'book.m4b')]
+            epub = out / 'book_readalong.epub'
+            if include_epub and epub.exists():
+                files.append((f'{title}.epub', epub))
+            series = book_series(self.dir(job['id']) / 'book.epub')
+
+            def progress(sent, total):
+                state['progress'] = int(sent * 100 / max(total, 1))
+                state['message'] = f'Uploading… {sent / 2**20:.0f} of {total / 2**20:.0f} MB'
+            client.upload(conf['library_id'], conf['folder_id'], job.get('title') or title, files,
+                          author=job.get('author') or None, series=series, overwrite=overwrite, on_progress=progress)
+            scanned = client.scan(conf['library_id'])
+            state.update(state='done', progress=100, finished_at=time.time(), replaced=overwrite,
+                         files=[name for name, _ in files],
+                         message='Sent to Audiobookshelf' + ('' if scanned else
+                                 '; it appears once Audiobookshelf scans the library (the key may not start scans)'))
+        except absmod.ABSConflict as e:
+            state.update(state='conflict', message=str(e))
+        except Exception as e:
+            state.update(state='failed', message=str(e))
+        finally:
+            with self.lock:
+                if job['id'] in self.jobs:
+                    self.save(job)
 
     def free_space(self, job_id):
         """Delete the per-chapter audio of a book. The .m4b and read-along EPUB stay; the next
@@ -534,7 +623,8 @@ class JobStore:
                       readalong=job.get('readalong'), annotate=job.get('annotate', False),
                       annotate_only=job.get('annotate_only', False), ollama_url=job.get('ollama_url'),
                       ollama_model=job.get('ollama_model'), emotion_map=self.emotion_map, annotations_path=sidecar,
-                      engine=job.get('engine') or 'kokoro', cast_path=out_dir / 'book.cast.json')
+                      engine=job.get('engine') or 'kokoro', cast_path=out_dir / 'book.cast.json',
+                      readalong_bitrate=job.get('readalong_bitrate') or '48k')
             m4b = out_dir / 'book.m4b'
             readalong_epub = out_dir / 'book_readalong.epub'
             with self.lock:

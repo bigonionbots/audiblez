@@ -32,17 +32,14 @@ emotions:
   # Voice blends are optional and language-specific, so the defaults have none. Example:
   #   sad: {speed: 0.88, pause_ms: 250, gain: 0.95, voices: {af_nicole: 1.0}, mix: 0.4}
 
-# Qwen3-TTS (engine "qwen") ignores the speed/gain/voice values above and is directed with a
-# sentence per line instead. Pauses (pause_ms, paragraph_pause_ms, scene_break_ms) still apply.
-# A span's direction is "<degree><style>." for dialogue ("Very angry, sharp and forceful.") and
-# "<narration_prefix><style>." for narration, scaled by intensity (narration by
-# narration_intensity too); below min_intensity, or for neutral, the plain line is used.
+# Qwen3-TTS (engine "qwen") ignores the speed/gain/voice values above. Each voice (see the book's
+# cast) gets one reference clip per emotion, spoken by VoiceDesign with the voice's description and
+# the style below; every line is then cloned from the clip of its emotion, or from the neutral clip
+# when its intensity (narration scaled by narration_intensity) is below clone_min_intensity.
+# Pauses (pause_ms, paragraph_pause_ms, scene_break_ms) still apply.
 qwen:
-  narration: "Calm, even audiobook narration."
-  dialogue: "Natural, conversational delivery."
-  narration_prefix: "Audiobook narration, "
-  min_intensity: 0.2
-  styles:
+  clone_min_intensity: 0.45
+  styles:                 # delivery of each emotion's reference clip
     happy: "warm and cheerful, a smile in the voice"
     sad: "sad and subdued, voice heavy"
     angry: "angry, sharp and forceful"

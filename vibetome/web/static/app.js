@@ -131,6 +131,7 @@ async function selectJob(id) {
     ollamaModel: job.ollama_model || localStorageGet('ollama_model') || info.ollama.model,
     selected: new Set(job.chapters.filter(c => c.selected).map(c => c.index)),
     engine: job.state === 'draft' ? (localStorageGet('engine') || 'kokoro') : (job.engine || 'kokoro'),
+    readalongBitrate: job.state === 'draft' ? (localStorageGet('readalong_bitrate') || '48k') : (job.readalong_bitrate || '64k'),
   };
   if (!qwenInfo().available) edit.engine = 'kokoro';
   cast = null;
@@ -194,6 +195,9 @@ function buildView() {
   raSel.value = edit.readalong === 'sentence' ? 'word' : edit.readalong;
   raSel.onchange = () => { edit.readalong = raSel.value; localStorageSet('readalong', raSel.value); updateReadalongHint(); updateSummary(); };
   updateReadalongHint();
+  const brSel = $('[data-field=readalong-bitrate]', root);
+  brSel.value = edit.readalongBitrate;
+  brSel.onchange = () => { edit.readalongBitrate = brSel.value; localStorageSet('readalong_bitrate', brSel.value); };
   setupEmotionBox(root);
 
   const speed = $('[data-field=speed]', root), out = $('[data-field=speed-out]', root);
@@ -304,8 +308,12 @@ function onViewClick(e) {
     'sel-auto': () => setSelection(current.chapters.filter(c => c.auto).map(c => c.index)),
     'refresh-models': refreshModels,
     'cast-preview': () => castPreview(btn),
+    'cast-reseed': () => castReseed(btn),
+    'cast-describe': () => castDescribe(btn),
     'cast-suggest': () => castSuggest(btn),
     'free-space': freeSpace,
+    'abs-send': () => absSend(false),
+    'abs-replace': () => absSend(true),
   };
   if (actions[act]) { if (act !== 'download') e.preventDefault(); actions[act](); }
 }
@@ -404,6 +412,8 @@ function updateView() {
   cacheRow.hidden = !(j.state === 'done' && j.cache_bytes > 0);
   $('.cache-info', root).textContent = `Chapter audio kept: ${fmtBytes(j.cache_bytes || 0)}. ` +
     'Re-runs then only regenerate the chapters you change.';
+
+  renderAbsRow(j, root, audioReady);
 
   // error / cancelled
   const err = $('[data-part=error]', root);
@@ -958,6 +968,7 @@ async function startJob() {
         readalong: edit.annotate && edit.annotateOnly ? 'off' : edit.readalong,
         annotate: edit.annotate, annotate_only: edit.annotate && edit.annotateOnly,
         ollama_url: edit.ollamaUrl, ollama_model: edit.ollamaModel, engine: edit.engine,
+        readalong_bitrate: edit.readalongBitrate,
       }),
     });
     lastRowsKey = '';
@@ -966,6 +977,200 @@ async function startJob() {
   } catch (e) {
     alert(e.message);
     btn.disabled = false;
+  }
+}
+
+// ---------- Audiobookshelf and OPDS ----------
+let conn = null;  // GET /api/settings (no secrets)
+const absReady = () => conn && conn.abs.url && conn.abs.api_key_set && conn.abs.library_id && conn.abs.folder_id;
+
+async function loadConnections() {
+  try { conn = await api('/api/settings'); } catch (_) { conn = null; }
+}
+
+function renderAbsRow(j, root, audioReady) {
+  const row = $('.abs-row', root);
+  row.hidden = !(audioReady && absReady());
+  if (row.hidden) return;
+  const st = j.abs || {};
+  const send = $('[data-act=abs-send]', row), replace = $('[data-act=abs-replace]', row);
+  send.disabled = st.state === 'uploading';
+  send.innerHTML = st.state === 'uploading' ? `<span class="spinner"></span> Sending… ${st.progress || 0}%`
+    : st.state === 'done' ? '⇪ Send again' : '⇪ Send to Audiobookshelf';
+  replace.hidden = st.state !== 'conflict';
+  const when = st.finished_at ? ` · ${new Date(st.finished_at * 1000).toLocaleString()}` : '';
+  $('.abs-status', row).textContent = st.state === 'uploading' ? (st.message || '')
+    : st.state === 'conflict' ? `${st.message}. Replace it with this version?`
+      : st.state ? `${st.state === 'done' ? '✓ ' : '⚠ '}${st.message || ''}${when}` : '';
+}
+
+async function absSend(overwrite) {
+  if (overwrite && !confirm('Replace the copy in Audiobookshelf with this version? (Needs the update and delete permissions.)')) return;
+  try {
+    current = await api(`/api/jobs/${current.id}/abs`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ overwrite }),
+    });
+    updateView();
+  } catch (e) { alert(e.message); }
+}
+
+function setupConnections() {
+  const dlg = $('#connections-dialog');
+  const f = name => $(`[data-cn=${name}]`, dlg);
+  let libraries = [];
+  const fillTargets = (selected) => {
+    const sel = f('abs-target');
+    const opts = [new Option(libraries.length ? 'Choose a library…' : '(connect first)', '')];
+    for (const lib of libraries) for (const fo of lib.folders) opts.push(new Option(`${lib.name} — ${fo.path}`, `${lib.id}|${fo.id}`));
+    if (selected && !opts.some(o => o.value === selected)) opts.push(new Option('(saved library)', selected));
+    sel.replaceChildren(...opts);
+    sel.value = selected || '';
+  };
+  $('#open-connections').onclick = async () => {
+    await loadConnections();
+    const c = conn || { abs: {}, opds: {} };
+    f('abs-url').value = c.abs.url || ''; f('abs-key').value = '';
+    f('abs-key-state').textContent = c.abs.api_key_set ? '(saved)' : '(not set)';
+    f('abs-epub').checked = !!c.abs.include_epub;
+    fillTargets(c.abs.library_id ? `${c.abs.library_id}|${c.abs.folder_id}` : '');
+    f('abs-status').textContent = '';
+    f('opds-url').value = c.opds.url || ''; f('opds-user').value = c.opds.username || ''; f('opds-pass').value = '';
+    f('opds-pass-state').textContent = c.opds.password_set ? '(saved)' : '';
+    f('saved').textContent = '';
+    dlg.showModal();
+  };
+  dlg.addEventListener('click', async (e) => {
+    if (e.target === dlg) { dlg.close(); return; }
+    const b = e.target.closest('[data-cn]');
+    if (!b || b.tagName !== 'BUTTON') return;
+    if (b.dataset.cn === 'close') dlg.close();
+    else if (b.dataset.cn === 'abs-test') {
+      f('abs-status').innerHTML = '<span class="spinner"></span> Connecting…';
+      try {
+        const res = await api('/api/integrations/abs/test', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: f('abs-url').value.trim() || null, api_key: f('abs-key').value.trim() || null }),
+        });
+        libraries = res.libraries;
+        const keep = f('abs-target').value;
+        fillTargets(keep);
+        f('abs-status').textContent = `✓ Signed in as ${res.user.username}` +
+          (res.user.can_upload ? '' : ' — but this user cannot upload!') +
+          (libraries.length ? '' : ' — no book libraries found');
+      } catch (err) { f('abs-status').textContent = `⚠ ${err.message}`; }
+    } else if (b.dataset.cn === 'save') {
+      const [libraryId, folderId] = (f('abs-target').value || '|').split('|');
+      const key = f('abs-key').value.trim(), pass = f('opds-pass').value;
+      try {
+        conn = await api('/api/settings', {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            abs: { url: f('abs-url').value.trim(), api_key: key || null, library_id: libraryId || null,
+                   folder_id: folderId || null, include_epub: f('abs-epub').checked },
+            opds: { url: f('opds-url').value.trim(), username: f('opds-user').value.trim(), password: pass ? pass : null },
+          }),
+        });
+        f('saved').textContent = '✓ Saved';
+        f('abs-key').value = ''; f('opds-pass').value = '';
+        f('abs-key-state').textContent = conn.abs.api_key_set ? '(saved)' : '(not set)';
+        f('opds-pass-state').textContent = conn.opds.password_set ? '(saved)' : '';
+        if (current) updateView();
+      } catch (err) { alert(err.message); }
+    }
+  });
+}
+
+const lib = { stack: [], feed: null, root: null };
+
+function setupLibrary() {
+  const dlg = $('#library-dialog');
+  const el = name => $(`[data-lib=${name}]`, dlg);
+  $('#open-library').onclick = async () => {
+    await loadConnections();
+    if (!conn || !conn.opds.url) { alert('Add your OPDS catalog URL in ⚙ Connections first.'); $('#open-connections').click(); return; }
+    dlg.showModal();
+    if (!lib.feed) libraryOpen(null, true);
+  };
+  dlg.addEventListener('click', (e) => {
+    if (e.target === dlg) { dlg.close(); return; }
+    const b = e.target.closest('[data-lib], [data-nav], [data-import]');
+    if (!b) return;
+    if (b.dataset.import) { libraryImport(b); return; }
+    if (b.dataset.nav) { libraryOpen(b.dataset.nav); return; }
+    const act = b.dataset.lib;
+    if (act === 'close') dlg.close();
+    else if (act === 'home') { lib.stack = []; libraryOpen(null, true); }
+    else if (act === 'back' && lib.stack.length > 1) { lib.stack.pop(); libraryOpen(lib.stack.pop()); }
+    else if (act === 'next' && lib.feed && lib.feed.next) libraryOpen(lib.feed.next);
+    else if (act === 'prev' && lib.feed && lib.feed.previous) libraryOpen(lib.feed.previous);
+  });
+  el('search-form').onsubmit = (e) => {
+    e.preventDefault();
+    const q = el('q').value.trim();
+    if (q) libraryOpen(`search:${q}`);
+  };
+}
+
+async function libraryOpen(url, reset) {
+  const dlg = $('#library-dialog');
+  const el = name => $(`[data-lib=${name}]`, dlg);
+  el('status').innerHTML = '<span class="spinner"></span> Loading…';
+  try {
+    const feed = url && url.startsWith('search:')
+      ? await api(`/api/opds/search?q=${encodeURIComponent(url.slice(7))}`)
+      : await api(`/api/opds/feed${url ? `?url=${encodeURIComponent(url)}` : ''}`);
+    if (reset) lib.stack = [];
+    lib.stack.push(url);
+    lib.feed = feed;
+    el('title').textContent = feed.title || 'Library';
+    el('crumbs').textContent = url && url.startsWith('search:') ? `Search: ${url.slice(7)}` : '';
+    el('prev').disabled = !feed.previous; el('next').disabled = !feed.next;
+    el('back').disabled = lib.stack.length < 2;
+    el('q').disabled = false;
+    const rows = feed.entries.map(entry => {
+      const row = document.createElement('div');
+      row.className = 'lib-item' + (entry.nav && !entry.epub ? ' nav' : '');
+      if (entry.nav && !entry.epub) row.dataset.nav = entry.nav;
+      const img = entry.image ? Object.assign(document.createElement('img'), { loading: 'lazy', alt: '', src: `/api/opds/image?url=${encodeURIComponent(entry.image)}` })
+        : Object.assign(document.createElement('div'), { className: 'ph', textContent: entry.nav && !entry.epub ? '📁' : '📕' });
+      img.onerror = () => img.replaceWith(Object.assign(document.createElement('div'), { className: 'ph', textContent: '📕' }));
+      const text = document.createElement('div');
+      text.innerHTML = '<div class="t"></div><div class="a"></div><div class="s"></div>';
+      $('.t', text).textContent = entry.title;
+      $('.a', text).textContent = entry.authors.join(', ');
+      $('.s', text).textContent = entry.summary;
+      const act = document.createElement('div');
+      if (entry.epub) {
+        const b = Object.assign(document.createElement('button'), { type: 'button', className: 'btn small primary', textContent: 'Import' });
+        b.dataset.import = entry.epub; b.dataset.title = entry.title;
+        act.append(b);
+      } else if (!entry.nav) {
+        act.className = 'small muted';
+        act.textContent = entry.formats.length ? `no EPUB (${entry.formats.map(x => x.split('/').pop()).join(', ')})` : '';
+      } else act.textContent = '›';
+      row.append(img, text, act);
+      return row;
+    });
+    el('body').replaceChildren(...(rows.length ? rows : [Object.assign(document.createElement('p'), { className: 'muted', textContent: 'Nothing here.' })]));
+    el('body').scrollTop = 0;
+    el('status').textContent = `${feed.entries.length} item${feed.entries.length === 1 ? '' : 's'}`;
+  } catch (e) {
+    el('status').textContent = `⚠ ${e.message}`;
+  }
+}
+
+async function libraryImport(btn) {
+  btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>';
+  try {
+    const job = await api('/api/opds/import', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: btn.dataset.import }),
+    });
+    $('#library-dialog').close();
+    await refreshJobs();
+    selectJob(job.id);
+  } catch (e) {
+    alert(`Import failed: ${e.message}`);
+    btn.disabled = false; btn.textContent = 'Import';
   }
 }
 
@@ -985,21 +1190,19 @@ function applyEngine() {
   if (qwen && !cast) loadCast();
 }
 
-function presetOptions(sel, extra) {
-  const opts = (extra || []).map(([v, label]) => new Option(label, v));
-  for (const p of qwenInfo().presets) {
-    opts.push(new Option(`${p.label} · ${p.gender}, ${p.age} · ${p.description.toLowerCase()} (${p.native})`, p.id));
-  }
-  sel.replaceChildren(...opts);
-}
+const CAST_TOP = 40;
 
 function setupCastBox(root) {
   if (!qwenInfo().available) return;
-  const nar = $('[data-cast=narrator]', root), dia = $('[data-cast=dialogue]', root);
-  presetOptions(nar);
-  presetOptions(dia, [['narrator', 'The narrator’s voice']]);
-  nar.onchange = () => saveCast({ narrator: nar.value });
-  dia.onchange = () => saveCast({ dialogue: dia.value });
+  const emo = $('[data-cast=preview-emotion]', root);
+  emo.replaceChildren(...qwenInfo().emotions.map(e => new Option(e, e)));
+  $('[data-cast=accent]', root).onchange = e => saveCast({ accent: e.target.value });
+  root.querySelectorAll('[data-cast-desc]').forEach(t => {
+    const role = t.dataset.castDesc.slice(1);
+    t.onchange = () => saveCast({ [role]: { description: t.value } });
+  });
+  $('[data-cast=filter]', root).oninput = () => renderCast();
+  $('[data-cast=show-all]', root).onchange = () => renderCast();
 }
 
 async function loadCast() {
@@ -1017,39 +1220,86 @@ async function saveCast(body) {
   renderCast();
 }
 
+function speaksAsOptions(sel, row) {
+  const opts = [new Option('Own voice', 'own')];
+  const others = cast.characters.filter(c => c !== row.name);
+  if (others.length) {
+    const og = document.createElement('optgroup');
+    og.label = 'Same voice as';
+    og.append(...others.map(c => new Option(c, c)));
+    opts.push(og);
+  }
+  opts.push(new Option('Other characters’ voice', '@other'), new Option('Narrator', '@narrator'),
+    new Option('Undecided (next run decides)', ''));
+  sel.replaceChildren(...opts);
+  sel.value = row.as || '';
+}
+
 function renderCast() {
   if (!view || !cast) return;
-  $('[data-cast=narrator]', view).value = cast.narrator;
-  $('[data-cast=dialogue]', view).value = cast.dialogue;
-  const box = $('.cast-characters', view);
-  const rows = [];
-  if (cast.characters.length) {
-    rows.push(...['Character', 'Lines', 'Voice', ''].map(t => Object.assign(document.createElement('div'), { className: 'head', textContent: t })));
+  const active = ['queued', 'running'].includes(current.state);
+  const accent = $('[data-cast=accent]', view);
+  if (document.activeElement !== accent) accent.value = cast.accent;
+  for (const role of ['narrator', 'other']) {
+    const t = $(`[data-cast-desc="@${role}"]`, view);
+    if (document.activeElement !== t) t.value = cast[role].description;
   }
-  for (const c of cast.characters.slice(0, 60)) {
+  const filter = $('[data-cast=filter]', view).value.trim().toLowerCase();
+  const all = $('[data-cast=show-all]', view).checked;
+  let rows = cast.speakers;
+  if (filter) rows = rows.filter(r => r.name.toLowerCase().includes(filter) || (r.merged || []).some(m => m.toLowerCase().includes(filter)));
+  else if (!all) rows = rows.filter((r, k) => k < CAST_TOP || r.as === 'own');
+  const box = $('.cast-speakers', view);
+  const out = [];
+  if (rows.length) out.push(...['Speaker', 'Lines', 'Speaks as', ''].map(t => Object.assign(document.createElement('div'), { className: 'head', textContent: t })));
+  for (const r of rows) {
+    const own = r.as === 'own';
     const who = document.createElement('div');
     who.className = 'who';
-    who.innerHTML = `<div><strong></strong>${c.source ? `<span class="src" title="${c.source === 'user' ? 'Chosen by you' : 'Picked automatically'}">${c.source === 'user' ? 'you' : 'auto'}</span>` : ''}</div><div class="aka"></div>`;
-    $('strong', who).textContent = c.names[0];
-    $('.aka', who).textContent = c.names.length > 1 ? `also ${c.names.slice(1).join(', ')}` : (c.sample || '');
-    $('.aka', who).title = c.sample || '';
-    const lines = Object.assign(document.createElement('div'), { className: 'lines', textContent: c.lines });
+    const badge = own && r.source ? `<span class="src" title="${r.source === 'user' ? 'Set by you' : 'Cast automatically'}">${r.source === 'user' ? 'you' : 'auto'}</span>` : '';
+    who.innerHTML = `<div><strong></strong>${badge}</div><div class="aka"></div>`;
+    $('strong', who).textContent = r.name;
+    $('.aka', who).textContent = own && r.merged && r.merged.length ? `also ${r.merged.join(', ')}` : (r.sample || '');
+    $('.aka', who).title = r.sample || '';
+    const lines = Object.assign(document.createElement('div'), { className: 'lines', textContent: r.lines || '' });
     const sel = document.createElement('select');
-    presetOptions(sel, [['', c.voice ? 'Pick automatically next run' : 'Other characters’ voice (until picked)'], ['narrator', 'The narrator’s voice']]);
-    sel.value = c.voice || '';
-    sel.onchange = () => saveCast({ voices: { [c.key]: sel.value || null } });
-    const play = Object.assign(document.createElement('button'), { type: 'button', className: 'btn ghost small', textContent: '▶', title: 'Preview with one of their lines' });
-    play.dataset.act = 'cast-preview'; play.dataset.key = c.key;
-    rows.push(who, lines, sel, play);
+    speaksAsOptions(sel, r);
+    sel.disabled = active;
+    sel.onchange = () => saveCast({ speakers: { [r.name]: { as: sel.value || null } } });
+    const acts = document.createElement('div');
+    acts.className = 'acts';
+    const btn = (label, act, title) => Object.assign(document.createElement('button'), { type: 'button', className: 'btn ghost small', textContent: label, title });
+    const play = btn('▶', 'cast-preview', 'Preview the voice this speaker uses');
+    play.dataset.act = 'cast-preview'; play.dataset.name = r.name;
+    acts.append(play);
+    if (own) {
+      const dice = btn('🎲', 'cast-reseed', 'A new take on this description');
+      dice.dataset.act = 'cast-reseed'; dice.dataset.name = r.name; dice.disabled = active;
+      const book = btn('✨', 'cast-describe', 'Describe this voice from the book: the LLM reads what the narration says about this character and their lines');
+      book.dataset.act = 'cast-describe'; book.dataset.name = r.name; book.disabled = active || !cast.annotated;
+      acts.append(dice, book);
+    }
+    const row = [who, lines, sel, acts];
+    if (!own && r.as && r.as !== 'own') row.forEach(el => el.classList.add('mapped'));
+    out.push(...row);
+    if (own) {
+      const desc = document.createElement('textarea');
+      desc.className = 'desc'; desc.rows = 2; desc.maxLength = 400; desc.value = r.description; desc.disabled = active;
+      desc.title = (r.described_from === 'book' ? 'Described from the book. ' : '') +
+        'How this character sounds: gender, age, pitch, texture, pace, temperament (the accent is added from above)';
+      desc.onchange = () => saveCast({ speakers: { [r.name]: { description: desc.value } } });
+      out.push(desc);
+    }
   }
-  box.replaceChildren(...rows);
-  const active = ['queued', 'running'].includes(current.state);
-  view.querySelectorAll('.cast-box select').forEach(s => { s.disabled = active; });
-  $('[data-act=cast-suggest]', view).disabled = active || !cast.characters.some(c => !c.voice);
+  box.replaceChildren(...out);
+  view.querySelectorAll('.cast-box textarea, [data-cast=accent], .voice-card button[data-act=cast-reseed]').forEach(el => { el.disabled = active; });
+  const undecided = cast.speakers.filter(r => !r.as).length;
+  $('[data-act=cast-suggest]', view).disabled = active || !undecided;
+  const ownCount = cast.speakers.filter(r => r.as === 'own').length;
   $('.cast-hint', view).textContent = active ? 'The cast can be changed once this run is over.'
-    : !cast.annotated ? 'Characters show up here after emotion annotation. Turn it on and voices are picked for them automatically; you can change them afterwards.'
-      : cast.characters.length ? `${cast.characters.length} speaking character${cast.characters.length > 1 ? 's' : ''} found in the annotations.`
-        : 'No named speakers in the annotations yet.';
+    : !cast.annotated ? 'Speakers show up here after emotion annotation. Turn it on and they are cast automatically; you can change everything afterwards.'
+      : `${cast.speakers.length} speaker names · ${ownCount} with their own voice · ${undecided} undecided` +
+        (!filter && !all && cast.speakers.length > CAST_TOP ? ` · showing the ${CAST_TOP} who speak most` : '');
 }
 
 async function castSuggest(btn) {
@@ -1060,37 +1310,46 @@ async function castSuggest(btn) {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ollama_url: edit.ollamaUrl, ollama_model: edit.ollamaModel }),
     }), { state: current.state });
-  } catch (e) { alert(`Could not pick voices: ${e.message}`); }
+  } catch (e) { alert(`Could not cast: ${e.message}`); }
   btn.textContent = label;
   renderCast();
 }
 
-async function castPreview(btn) {
-  if (!cast) return;
-  let voice, text;
-  if (btn.dataset.role) {
-    voice = btn.dataset.role === 'narrator' ? cast.narrator : cast.dialogue;
-    if (voice === 'narrator') voice = cast.narrator;
-    text = btn.dataset.role === 'narrator' ? $('[data-field=preview-text]', view).value.trim().slice(0, 300)
-      : '“I suppose you had better come in, then,” she said. “Mind the step.”';
-  } else {
-    const c = cast.characters.find(x => x.key === btn.dataset.key);
-    voice = (c && c.voice) || cast.dialogue;
-    if (voice === 'narrator') voice = cast.narrator;
-    text = (c && c.sample) || 'Hello there.';
-  }
+async function castDescribe(btn) {
   const label = btn.textContent;
   btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>';
-  btn.title = 'The first preview also loads the model, which can take up to a minute';
   try {
-    const blob = await api('/api/qwen/preview', {
+    cast = Object.assign(await api(`/api/jobs/${current.id}/cast/describe`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ voice, text: text || 'Hello there.', device: edit.device }),
+      body: JSON.stringify({ name: btn.dataset.name, ollama_url: edit.ollamaUrl, ollama_model: edit.ollamaModel }),
+    }), { state: current.state });
+    renderCast();
+  } catch (e) { alert(`Could not describe: ${e.message}`); btn.disabled = false; btn.textContent = label; }
+}
+
+async function castReseed(btn) {
+  const name = btn.dataset.name;
+  const body = name.startsWith('@') ? { [name.slice(1)]: { reseed: true } } : { speakers: { [name]: { reseed: true } } };
+  await saveCast(body);
+  const play = view.querySelector(`[data-act=cast-preview][data-name="${CSS.escape(name)}"]`);
+  if (play) castPreview(play);  // let them hear the new take right away
+}
+
+async function castPreview(btn) {
+  if (!cast) return;
+  const label = btn.textContent;
+  btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>';
+  btn.title = 'Creating the clip (the first one also loads the voice designer, which can take up to a minute)';
+  try {
+    const blob = await api(`/api/jobs/${current.id}/cast/preview`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: btn.dataset.name, emotion: $('[data-cast=preview-emotion]', view).value, device: edit.device }),
     });
     const audio = $('.cast-audio', view);
     if (audio.src) URL.revokeObjectURL(audio.src);
     audio.src = URL.createObjectURL(blob);
     audio.play().catch(() => {});
+    cast.speakers.forEach(r => { if (r.name === btn.dataset.name) r.has_clip = true; });
   } catch (e) { alert(`Preview failed: ${e.message}`); }
   btn.disabled = false; btn.textContent = label; btn.title = 'Preview';
 }
@@ -1171,7 +1430,8 @@ async function tick() {
       const summary = jobs.find(j => j.id === current.id);
       if (!summary) { showEmpty(); return; }
       const changed = summary.state !== current.state || summary.progress !== current.progress || summary.message !== current.message;
-      if (ACTIVE.includes(summary.state) || changed) {
+      const uploading = current.abs && current.abs.state === 'uploading';
+      if (ACTIVE.includes(summary.state) || changed || uploading) {
         current = await api(`/api/jobs/${current.id}`);
         updateView();
         if (ACTIVE.includes(current.state) || changed) refreshLog();
@@ -1191,6 +1451,9 @@ async function init() {
   renderDeviceBadge();
   setupUpload();
   setupTextViewer();
+  setupConnections();
+  setupLibrary();
+  await loadConnections();
   await refreshJobs();
   const id = location.hash.slice(1);
   if (id && jobs.some(j => j.id === id)) selectJob(id);

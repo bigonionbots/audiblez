@@ -480,8 +480,16 @@ def _clips(units, duration):
     return clips
 
 
-def _encode_m4a(wav_path, out_path):
-    proc = subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', str(wav_path), '-c:a', 'aac', '-b:a', '64k',
+# AAC bitrates for the audio inside a read-along EPUB. The voice is 24 kHz mono speech, so 48k sounds
+# close to 64k at three quarters of the size, and 32k is fine for narration at half.
+AUDIO_BITRATES = ('32k', '48k', '64k')
+DEFAULT_AUDIO_BITRATE = '48k'
+
+
+def _encode_m4a(wav_path, out_path, bitrate=DEFAULT_AUDIO_BITRATE):
+    if bitrate not in AUDIO_BITRATES:
+        raise ValueError(f'audio bitrate must be one of {AUDIO_BITRATES}')
+    proc = subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', str(wav_path), '-c:a', 'aac', '-b:a', bitrate,
                            '-movflags', '+faststart', str(out_path)])
     if proc.returncode != 0:
         raise RuntimeError(f'ffmpeg failed to encode {wav_path}')
@@ -528,7 +536,8 @@ def _make_nav(opf_root, opf, zf, nav_path):
             f'<body><nav epub:type="toc" id="toc"><h1>Contents</h1>{ol(entries)}</nav></body></html>').encode('utf-8')
 
 
-def build_epub(epub_path, chapters, out_path, granularity='word', log=print, on_progress=None):
+def build_epub(epub_path, chapters, out_path, granularity='word', log=print, on_progress=None,
+               audio_bitrate=DEFAULT_AUDIO_BITRATE):
     """Write a read-along copy of epub_path. on_progress(done, total) is called per chapter.
 
     chapters: list of (zip_path, wav_path, timing_dict) in reading order.
@@ -599,7 +608,7 @@ def build_epub(epub_path, chapters, out_path, granularity='word', log=print, on_
             audio_path = f'{asset_dir}/chapter_{n:03d}.m4a'
             smil_path = f'{asset_dir}/chapter_{n:03d}.smil'
             m4a_tmp = Path(tmp) / f'chapter_{n:03d}.m4a'
-            _encode_m4a(wav_path, m4a_tmp)
+            _encode_m4a(wav_path, m4a_tmp, audio_bitrate)
             added.append((audio_path, m4a_tmp, zipfile.ZIP_STORED))
 
             text_ref = quote(_rel(smil_path, xhtml_path))
