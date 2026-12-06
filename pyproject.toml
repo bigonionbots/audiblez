@@ -49,9 +49,9 @@ requires = ["poetry-core>=2.0.0,<3.0.0"]
 build-backend = "poetry.core.masonry.api"
 
 [project.urls]
-Homepage = "https://github.com/bigonionbots/audiblez"
-Repository = "https://github.com/bigonionbots/audiblez"
-Issues = "https://github.com/bigonionbots/audiblez/issues"
+Homepage = "https://github.com/bigonionbots/vibetome"
+Repository = "https://github.com/bigonionbots/vibetome"
+Issues = "https://github.com/bigonionbots/vibetome/issues"
 "Based on (audiblez)" = "https://github.com/santinic/audiblez"
 
 [project.scripts]
