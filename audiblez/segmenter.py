@@ -1,0 +1,199 @@
+"""Split chapter text into paragraphs, and paragraphs into narration / dialogue spans.
+
+Pure text processing: no TTS and no LLM. Punctuation (quotes, em-dashes, ellipses, ?!) is
+kept exactly as written. Only whitespace is collapsed and zero-width characters removed.
+
+    paragraphs_from_xhtml(bytes) / paragraphs_from_text(str) -> [Paragraph]
+    split_spans(text) -> [Span]
+
+A Paragraph with scene_break_before=True follows a scene break: a line of symbols such as
+"***", "* * *" or "⁂", an <hr/>, an empty <p> (XHTML), or two or more blank lines (text).
+"""
+import re
+from dataclasses import dataclass, field
+
+ZERO_WIDTH = dict.fromkeys(map(ord, '­​‌‍⁠﻿'))
+SCENE_BREAK_RE = re.compile(r'^[\s*#~•·⁂†‡§◆◇○●■□_=\-–—]+$')
+
+# opening quote -> acceptable closing quotes
+DOUBLE_QUOTES = {
+    '“': '”',
+    '"': '"',
+    '«': '»',
+    '»': '«',   # Danish/German style »...«
+    '„': '“”',  # German „...“ and Polish „...”
+    '「': '」',
+    '『': '』',
+}
+
+
+@dataclass
+class Span:
+    type: str  # 'narration' | 'dialogue'
+    text: str
+    start: int  # offsets into Paragraph.text
+    end: int
+
+
+@dataclass
+class Paragraph:
+    index: int
+    text: str
+    scene_break_before: bool = False
+    spans: list = field(default_factory=list)
+    # XHTML only, for read-along timings: index into readalong.find_block_elements(), and
+    # raw_map[i] = position in that block's raw text of character i of `text`.
+    block_index: int = field(default=None, compare=False, repr=False)
+    raw_map: list = field(default=None, compare=False, repr=False)
+
+
+def clean(text):
+    """Collapse whitespace runs to a single space and drop zero-width characters."""
+    return ' '.join(text.translate(ZERO_WIDTH).split())
+
+
+def is_scene_break(text):
+    t = text.strip()
+    return bool(t) and bool(SCENE_BREAK_RE.match(t)) and not any(ch.isalnum() for ch in t)
+
+
+def _has_words(s):
+    return any(ch.isalnum() for ch in s)
+
+
+def split_spans(text):
+    """Split one paragraph into narration and dialogue spans.
+
+    Dialogue is text inside double quotes (“…”, "…", «…», „…“, 「…」). Single curly quotes
+    (‘…’) count as dialogue only when the paragraph has no double quotes, the ‘ starts a word,
+    and the closing ’ is not followed by a letter, so apostrophes ("don’t") are ignored.
+    An unclosed opening quote runs to the end of the paragraph (the multi-paragraph speech
+    convention). Narration pieces without any letters or digits (a lone "—" or ".") are
+    merged into the neighbouring span so they are not spoken on their own."""
+    pieces = []  # (type, start, end)
+    use_single = not any(q in text for q in DOUBLE_QUOTES)
+    i, n, last = 0, len(text), 0
+    while i < n:
+        ch = text[i]
+        close_at = None
+        if ch in DOUBLE_QUOTES:
+            closers = DOUBLE_QUOTES[ch]
+            j = i + 1
+            while j < n and text[j] not in closers:
+                j += 1
+            close_at = j  # == n when unclosed
+        elif ch == '‘' and use_single and (i == 0 or not text[i - 1].isalnum()):
+            j = i + 1
+            while j < n and not (text[j] == '’' and (j + 1 == n or not text[j + 1].isalpha())):
+                j += 1
+            if j < n:
+                close_at = j
+        if close_at is None:
+            i += 1
+            continue
+        if i > last:
+            pieces.append(('narration', last, i))
+        end = min(close_at + 1, n)
+        pieces.append(('dialogue', i, end))
+        i = last = end
+    if last < n:
+        pieces.append(('narration', last, n))
+
+    # Trim whitespace, then fold word-less narration into a neighbour.
+    spans = []
+    for kind, s, e in pieces:
+        while s < e and text[s].isspace():
+            s += 1
+        while e > s and text[e - 1].isspace():
+            e -= 1
+        if s >= e:
+            continue
+        if kind == 'narration' and not _has_words(text[s:e]):
+            if spans:
+                spans[-1].end = e
+                spans[-1].text = text[spans[-1].start:e]
+                continue
+            # leading punctuation: attach to the next span once it exists
+            spans.append(Span('narration', text[s:e], s, e))
+            continue
+        if spans and spans[-1].type == 'narration' and not _has_words(spans[-1].text):
+            prev = spans.pop()
+            s = prev.start
+        spans.append(Span(kind, text[s:e], s, e))
+    return spans
+
+
+def _finish(raw_items):
+    """raw_items: sequence of str (paragraph text), None (scene break), or
+    (raw_text, block_index) for XHTML blocks."""
+    paragraphs, pending_break = [], False
+    for item in raw_items:
+        block_index = raw_map = None
+        if isinstance(item, tuple):
+            item, block_index = item
+        if item is None or is_scene_break(item):
+            pending_break = bool(paragraphs)  # ignore breaks before the first paragraph
+            continue
+        if block_index is not None:
+            from audiblez import readalong as ra
+            text, raw_map = ra._normalize(item)  # same result as clean(), plus the index map
+        else:
+            text = clean(item)
+        if not text:
+            continue
+        p = Paragraph(len(paragraphs), text, scene_break_before=pending_break,
+                      block_index=block_index, raw_map=raw_map)
+        p.spans = split_spans(text)
+        paragraphs.append(p)
+        pending_break = False
+    return paragraphs
+
+
+def paragraphs_from_text(text):
+    """Plain text: paragraphs are separated by blank lines; two or more blank lines (or a
+    line of symbols such as ***) mark a scene break."""
+    items, buf, blanks = [], [], 0
+    for line in text.replace('\r\n', '\n').replace('\r', '\n').split('\n'):
+        if line.strip():
+            if buf and blanks:
+                items.append(' '.join(buf))
+                buf = []
+            if blanks >= 2 and items:
+                items.append(None)
+            blanks = 0
+            if is_scene_break(line):
+                if buf:
+                    items.append(' '.join(buf))
+                    buf = []
+                items.append(None)
+            else:
+                buf.append(line.strip())
+        else:
+            blanks += 1
+    if buf:
+        items.append(' '.join(buf))
+    return _finish(items)
+
+
+def paragraphs_from_xhtml(xhtml_bytes):
+    """XHTML chapter: paragraphs are the innermost block elements with text (the same
+    extraction the read-along feature uses). <hr/> and empty <p> elements mark scene breaks."""
+    from audiblez import readalong as ra
+    root = ra.parse_xhtml(xhtml_bytes)
+    blocks = ra.find_block_elements(root)
+    block_pos = {el: k for k, el in enumerate(blocks)}
+    body = next(root.iter('{*}body', 'body'), None)
+    if body is None:
+        return []
+    items = []
+    for el in body.iter():
+        if el in block_pos:
+            items.append((ra.block_text(el), block_pos[el]))
+            continue
+        name = ra._localname(el)
+        if name == 'hr':
+            items.append(None)
+        elif name == 'p' and not ra._has_spoken_text(el) and \
+                all(ra._localname(c) == 'br' for c in el if isinstance(c.tag, str)):
+            items.append(None)  # blank-line marker, e.g. <p>&#160;</p>
+    return _finish(items)

@@ -1,0 +1,32 @@
+# Default emotion -> delivery mapping for Kokoro. Copy this file, edit it, and pass it with
+# --emotion-map (CLI) or put it at <data dir>/emotion_map.yaml (web UI). Keys you leave out
+# keep these defaults.
+#
+# Kokoro has no emotion input. "Emotion" here means choosing the voice blend, speed, loudness
+# and pauses for each span. Every value describes full intensity (1.0). An annotation's
+# intensity scales the offset from "neutral":
+#   speed  = UI speed × (neutral.speed + (emotion.speed − neutral.speed) × intensity)
+#   pause  = pause_after_ms + neutral.pause_ms + (emotion.pause_ms − neutral.pause_ms) × intensity
+#   gain   = neutral.gain + (emotion.gain − neutral.gain) × intensity
+#   voice  = base voice blended with emotion.voices by (emotion.mix × intensity)
+
+narrator_voice: null      # null = the voice picked in the UI / with -v
+dialogue_voice: null      # null = same as the narrator
+speakers: {}              # per-speaker overrides, e.g. {"Alice": bf_emma, "Miss Marker|Marker": {bf_alice: 0.6, bf_lily: 0.4}}
+
+paragraph_pause_ms: 450   # silence between paragraphs
+scene_break_ms: 1600      # silence at *** / blank-line scene breaks (replaces the paragraph pause)
+
+emotions:
+  neutral: {speed: 1.00, pause_ms: 0,   gain: 1.00}
+  happy:   {speed: 1.08, pause_ms: 0,   gain: 1.00}
+  sad:     {speed: 0.88, pause_ms: 250, gain: 0.95}
+  angry:   {speed: 1.10, pause_ms: 100, gain: 1.10}
+  fearful: {speed: 1.10, pause_ms: 150, gain: 0.95}
+  tense:   {speed: 1.04, pause_ms: 200, gain: 1.00}
+  tender:  {speed: 0.92, pause_ms: 150, gain: 0.90}
+  excited: {speed: 1.15, pause_ms: 0,   gain: 1.05}
+  somber:  {speed: 0.85, pause_ms: 350, gain: 0.95}
+  whisper: {speed: 0.90, pause_ms: 200, gain: 0.60}
+  # Voice blends are optional and language-specific, so the defaults have none. Example:
+  #   sad: {speed: 0.88, pause_ms: 250, gain: 0.95, voices: {af_nicole: 1.0}, mix: 0.4}

@@ -212,3 +212,18 @@ th.c-num { text-align: right; }
 
 .spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -1px; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* ---------- emotion annotation ---------- */
+.emotion-box { border: 1px solid var(--border); border-radius: 8px; padding: 6px 14px 12px; margin: 0 0 14px; }
+.emotion-box legend { padding: 0 6px; }
+.emotion-box p { margin: 4px 0 10px; }
+.emotion-box.off .emotion-body, .emotion-box.off p { display: none; }
+.check { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: .9rem; cursor: pointer; }
+.check input { accent-color: var(--accent); width: 16px; height: 16px; }
+input[type=text] { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; width: 100%; }
+input[type=text]:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.link-btn { font: inherit; font-size: .8rem; font-weight: 400; background: none; border: none; color: var(--accent); cursor: pointer; padding: 0; }
+.annotation-file { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+select:disabled { opacity: .55; }
+.emotion-box.off { border-color: transparent; padding-bottom: 0; padding-left: 0; }
+.emotion-box.off legend { padding-left: 0; }

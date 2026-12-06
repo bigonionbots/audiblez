@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="bookid">urn:uuid:5b7e3c1a-audiblez-emotion-fixture</dc:identifier>
+    <dc:title>The Lighthouse Keeper's Daughter</dc:title>
+    <dc:creator>Audiblez Test Fixture</dc:creator>
+    <dc:language>en</dc:language>
+    <meta property="dcterms:modified">2026-12-06T00:00:00Z</meta>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="chapter_1" href="chapter_1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="chapter_2" href="chapter_2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="chapter_1"/>
+    <itemref idref="chapter_2"/>
+  </spine>
+</package>

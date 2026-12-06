@@ -72,12 +72,13 @@
   <div class="card result-card" data-part="result">
     <div class="result-top">
       <div>
-        <strong>Your audiobook is ready</strong>
+        <strong class="result-title">Your audiobook is ready</strong>
         <div class="muted small result-info"></div>
       </div>
       <div class="downloads">
         <a class="btn primary" data-act="download">⬇ Audiobook .m4b</a>
         <a class="btn" data-act="download-epub" hidden>⬇ Read-along .epub</a>
+        <a class="btn" data-act="download-annotations" hidden>⬇ Annotations .json</a>
       </div>
     </div>
     <audio controls preload="none" class="player"></audio>
@@ -120,6 +121,34 @@
           <small class="muted readalong-hint"></small>
         </label>
       </div>
+      <fieldset class="emotion-box">
+        <legend>
+          <label class="check"><input type="checkbox" data-field="annotate"> Emotion annotation <span class="muted small">(local LLM via Ollama)</span></label>
+        </legend>
+        <p class="muted small">An LLM reads each paragraph first and labels its narration and dialogue with an emotion and
+          intensity. Each span is then spoken with its own voice blend, speed, loudness and pauses, as set in
+          <code class="emotion-map-path">emotion_map.yaml</code>. Results are cached, so re-runs skip the LLM.</p>
+        <div class="emotion-body">
+          <div class="grid2">
+            <label class="field">
+              <span>Ollama URL</span>
+              <input type="text" data-field="ollama-url" spellcheck="false">
+            </label>
+            <label class="field">
+              <span>Model <button type="button" class="link-btn" data-act="refresh-models">↻ list models</button></span>
+              <input type="text" data-field="ollama-model" list="ollama-models" spellcheck="false">
+              <datalist id="ollama-models"></datalist>
+              <small class="muted models-hint"></small>
+            </label>
+          </div>
+          <label class="check"><input type="checkbox" data-field="annotate-only"> Annotate only: write the annotation file, no audio</label>
+          <div class="annotation-file" hidden>
+            <span class="muted small annotation-file-info"></span>
+            <a class="btn ghost small" data-act="download-annotations-2">⬇ Download</a>
+            <label class="btn ghost small">⬆ Upload edited<input type="file" accept=".json,application/json" data-field="annotations-upload" hidden></label>
+          </div>
+        </div>
+      </fieldset>
       <div class="field">
         <span>Voice preview</span>
         <div class="preview-row">

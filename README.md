@@ -104,6 +104,91 @@ The web UI has no authentication. Don't expose it to the internet without puttin
 
 Without Docker: `pip install ".[web]"` and run `audiblez-web --host 0.0.0.0 --port 8000`.
 
+## Emotion annotation (optional, local LLM)
+
+Kokoro has no emotion input: it only takes phonemes, a voice (a style vector) and a speed. With
+`--annotate`, a local LLM served by [Ollama](https://ollama.com) first reads the book, paragraph by
+paragraph. Each paragraph is split into narration and dialogue (quoted text), and the LLM labels every
+span with an emotion, an intensity and a pause. Each span is then spoken with its own **voice blend,
+speed, loudness and pauses** taken from an emotion map. Without `--annotate`, nothing changes.
+
+```bash
+docker compose up -d ollama                              # or any Ollama server
+docker exec ollama ollama pull qwen2.5:7b-instruct       # once
+
+audiblez book.epub -v af_heart --annotate-only           # LLM pass only: writes book.annotations.json
+# ...look at / hand-edit book.annotations.json...
+audiblez book.epub -v af_heart --annotate --emotion-map my_emotions.yaml
+```
+
+| Option | Meaning |
+|---|---|
+| `--annotate` | run the annotation pass, then synthesize with it |
+| `--annotate-only` | run the annotation pass and write the sidecar, no audio |
+| `--ollama-url` / `--ollama-model` | server and model (defaults: `$OLLAMA_URL` / `$OLLAMA_MODEL`, else `http://localhost:11434` and `qwen2.5:7b-instruct`) |
+| `--emotion-map FILE` | YAML or JSON emotion map (defaults below) |
+| `--annotations FILE` | sidecar path (default `<output>/<book>.annotations.json`) |
+| `--chapters 3,5-7` | only these chapters (numbers from the `#` column of the chapter table) |
+
+In the web UI, the same options are under **Emotion annotation** in each book's settings. The emotion
+map is `data/emotion_map.yaml`, created from the defaults on first start. You can also download the
+annotation file there, edit it and upload it again.
+
+**The annotation file** (`<book>.annotations.json`) is keyed by chapter number (the `#` column of the chapter table) and paragraph index (from 0) and stores a
+hash of each paragraph's text. Reruns reuse it without calling the LLM, an interrupted run resumes, and you can
+hand-edit it: an entry is only replaced when its paragraph's text changes. An invalid edit (say, an unknown
+emotion) is reported and spoken as neutral, but left in the file for you to fix. Each span looks like this:
+
+```json
+{"type": "dialogue", "speaker": "Mara", "emotion": "fearful", "intensity": 0.7,
+ "pause_after_ms": 300, "text": "“That’s a ship,”"}
+```
+
+The emotions are `neutral, happy, sad, angry, fearful, tense, tender, excited, somber, whisper`. The file
+doesn't depend on Kokoro, so another TTS engine could read the same annotations. If the LLM returns invalid
+JSON, the request is retried once and then falls back to neutral. All LLM access lives in
+`audiblez/llm_ollama.py`, so another LLM engine can be swapped in.
+
+**The emotion map** sets how each emotion sounds. Every value describes full intensity, and the annotation's
+intensity scales the offset from `neutral`:
+
+- speed = UI speed × (neutral.speed + (emotion.speed − neutral.speed) × intensity)
+- pause after a span = pause_after_ms + neutral.pause_ms + (emotion.pause_ms − neutral.pause_ms) × intensity
+- gain = neutral.gain + (emotion.gain − neutral.gain) × intensity
+- voice = base voice blended with the emotion's `voices` by `mix × intensity`
+
+Blended voices are weighted sums of Kokoro voicepacks, cached per blend. Sample `emotion_map.yaml`:
+
+```yaml
+narrator_voice: af_heart              # null = the voice picked with -v / in the UI
+dialogue_voice: {af_heart: 0.6, af_bella: 0.4}
+speakers:                             # per-character voices; "|" separates name variants
+  Mara: af_nicole
+  "Dr. Lewis|the doctor": am_adam
+  Captain Reyes: {am_onyx: 0.7, am_michael: 0.3}
+
+paragraph_pause_ms: 450               # silence between paragraphs
+scene_break_ms: 1600                  # at *** / blank-line scene breaks
+
+emotions:
+  neutral: {speed: 1.00, pause_ms: 0,   gain: 1.00}
+  happy:   {speed: 1.08, pause_ms: 0,   gain: 1.00, voices: {af_bella: 1.0}, mix: 0.3}
+  sad:     {speed: 0.88, pause_ms: 250, gain: 0.95, voices: {af_nicole: 1.0}, mix: 0.4}
+  angry:   {speed: 1.10, pause_ms: 100, gain: 1.10}
+  fearful: {speed: 1.10, pause_ms: 150, gain: 0.95}
+  tense:   {speed: 1.04, pause_ms: 200, gain: 1.00}
+  tender:  {speed: 0.92, pause_ms: 150, gain: 0.90, voices: {af_nicole: 1.0}, mix: 0.3}
+  excited: {speed: 1.15, pause_ms: 0,   gain: 1.05}
+  somber:  {speed: 0.85, pause_ms: 350, gain: 0.95}
+  whisper: {speed: 0.90, pause_ms: 200, gain: 0.60, voices: {af_nicole: 1.0}, mix: 0.6}
+```
+
+Keys you leave out keep the defaults in `audiblez/emotion_map.default.yaml`, which has no voice blends
+because voices are language-specific. Annotated chapters are written as `*.emo.wav` with a fingerprint,
+so editing the annotations or the map regenerates exactly the chapters that changed. Chapter markers in
+the `.m4b` work as usual. Annotation combines with read-along EPUBs (`--annotate --readalong word`): the
+highlighting follows the emotional delivery, pauses included.
+
 ## How to run on Windows
 
 After many trials, on Windows we recommend to install audiblez in a Python venv:

@@ -7,9 +7,13 @@ Configuration via environment variables:
                          'cpu' also hides the GPUs entirely. Each job can pick its own device in the UI.
     AUDIBLEZ_KEEP_WAVS   '1' keeps per-chapter wavs after the .m4b is built (default: delete them)
     AUDIBLEZ_MAX_UPLOAD_MB  upload size limit (default 200)
+    OLLAMA_URL / OLLAMA_MODEL  defaults for the optional emotion annotation pass
+The emotion map used for annotated books is DATA_DIR/emotion_map.yaml (created from the
+packaged defaults on first start, so it can be edited).
 """
 import argparse
 import io
+import json
 import os
 import re
 import threading
@@ -34,6 +38,7 @@ DATA_DIR = Path(os.environ.get('AUDIBLEZ_DATA_DIR', './audiblez-data')).resolve(
 KEEP_WAVS = os.environ.get('AUDIBLEZ_KEEP_WAVS', '0') == '1'
 MAX_UPLOAD = int(os.environ.get('AUDIBLEZ_MAX_UPLOAD_MB', '200')) * 1024 * 1024
 ALL_VOICES = {v for vs in voices.values() for v in vs}
+EMOTION_MAP = DATA_DIR / 'emotion_map.yaml'
 
 store: JobStore = None
 devices = []         # [{'id': 'cuda:0', 'name': ..., 'memory_gb': ...}, ..., {'id': 'cpu', ...}]
@@ -74,7 +79,14 @@ async def lifespan(_app):
     print(f'audiblez-web: default device {default_device}, data in {DATA_DIR}')
     core.load_spacy()
     core.set_espeak_library()
-    store = JobStore(DATA_DIR, [d['id'] for d in devices], default_device, keep_wavs=KEEP_WAVS)
+    if not EMOTION_MAP.exists():
+        import shutil
+        from audiblez.emotion import DEFAULT_MAP_PATH
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(DEFAULT_MAP_PATH, EMOTION_MAP)
+        print(f'audiblez-web: wrote editable emotion map to {EMOTION_MAP}')
+    store = JobStore(DATA_DIR, [d['id'] for d in devices], default_device, keep_wavs=KEEP_WAVS,
+                     emotion_map=EMOTION_MAP)
     store.start_workers()
     yield
 
@@ -116,7 +128,22 @@ def info():
                        'voices': vs} for code, vs in voices.items()],
         'default_voice': 'af_heart',
         'max_upload_mb': MAX_UPLOAD // (1024 * 1024),
+        'ollama': {'url': os.environ.get('OLLAMA_URL') or 'http://localhost:11434',
+                   'model': os.environ.get('OLLAMA_MODEL') or 'qwen2.5:7b-instruct'},
+        'emotion_map': str(EMOTION_MAP),
     }
+
+
+@app.get('/api/ollama/models')
+def ollama_models(url: str | None = None):
+    """Models installed on an Ollama server, for the model picker."""
+    from audiblez.llm_ollama import OllamaEngine, LLMError
+    if url and not re.match(r'^https?://[^\s/]+(:\d+)?/?$', url):
+        raise HTTPException(400, 'URL must look like http://host:11434')
+    try:
+        return {'models': OllamaEngine(url=url).list_models()}
+    except LLMError as e:
+        raise HTTPException(502, str(e))
 
 
 @app.get('/api/jobs')
@@ -149,6 +176,10 @@ class StartRequest(BaseModel):
     chapters: list[int]
     device: str | None = None
     readalong: Literal['word', 'sentence', 'paragraph', 'off'] = 'word'
+    annotate: bool = False
+    annotate_only: bool = False
+    ollama_url: str | None = Field(None, max_length=300)
+    ollama_model: str | None = Field(None, max_length=200)
 
 
 @app.post('/api/jobs/{job_id}/start')
@@ -158,7 +189,9 @@ def start_job(job_id: str, req: StartRequest):
         raise HTTPException(400, f'Unknown voice {req.voice}')
     try:
         job = store.start(job_id, req.voice, req.speed, req.chapters, req.device,
-                          None if req.readalong == 'off' else req.readalong)
+                          None if req.readalong == 'off' else req.readalong,
+                          annotation={'annotate': req.annotate, 'annotate_only': req.annotate_only,
+                                      'ollama_url': req.ollama_url, 'ollama_model': req.ollama_model})
         return job | _extras(job)
     except ValueError as e:
         raise HTTPException(409, str(e))
@@ -216,6 +249,40 @@ def readalong_epub(job_id: str):
         raise HTTPException(404, 'Read-along EPUB not available')
     return FileResponse(path, media_type='application/epub+zip',
                         filename=_download_name(job)[:-4] + ' (read-along).epub')
+
+
+@app.get('/api/jobs/{job_id}/annotations')
+def get_annotations(job_id: str):
+    job = _job_or_404(job_id)
+    path = store.dir(job_id) / 'out' / 'book.annotations.json'
+    if not path.exists():
+        raise HTTPException(404, 'No annotations yet')
+    return FileResponse(path, media_type='application/json',
+                        filename=_download_name(job)[:-4] + '.annotations.json')
+
+
+@app.put('/api/jobs/{job_id}/annotations')
+async def put_annotations(job_id: str, file: UploadFile = File(...)):
+    """Replace the sidecar with a hand-edited copy. The next run uses it; paragraphs whose
+    text no longer matches are re-annotated, invalid entries fall back to neutral."""
+    from audiblez.annotations import FORMAT
+    job = _job_or_404(job_id)
+    if job['state'] in ('queued', 'running'):
+        raise HTTPException(409, 'Wait for the job to finish (or cancel it) before uploading annotations')
+    data = await file.read(20 * 1024 * 1024 + 1)
+    try:
+        parsed = json.loads(data)
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise HTTPException(400, f'Not valid JSON: {e}')
+    if not isinstance(parsed, dict) or parsed.get('format') != FORMAT or not isinstance(parsed.get('chapters'), dict):
+        raise HTTPException(400, 'This is not an audiblez annotations file')
+    path = store.dir(job_id) / 'out' / 'book.annotations.json'
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(data)
+    with store.lock:
+        job['annotations_size'] = len(data)
+        store.save(job)
+    return job | _extras(job)
 
 
 @app.get('/api/jobs/{job_id}/log', response_class=PlainTextResponse)

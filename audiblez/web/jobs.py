@@ -5,7 +5,8 @@ Each job lives in DATA_DIR/jobs/<id>/:
     book.epub     the uploaded e-book
     cover         cover image, if the epub has one
     log.txt       stdout captured while the job ran
-    out/          chapter wavs, chapters.txt and the final book.m4b
+    out/          chapter wavs, chapters.txt, the final book.m4b, book_readalong.epub and
+                  book.annotations.json (emotion annotation sidecar)
 
 Each device (every visible GPU, plus the CPU) has its own queue and worker thread.
 Jobs on the same device run one at a time, and jobs on different GPUs run in parallel.
@@ -80,11 +81,12 @@ def _install_tee():
 
 
 class JobStore:
-    def __init__(self, data_dir, devices, default_device, keep_wavs=False):
+    def __init__(self, data_dir, devices, default_device, keep_wavs=False, emotion_map=None):
         """devices: list of device ids such as ['cuda:0', 'cuda:1', 'cpu']."""
         self.root = Path(data_dir) / 'jobs'
         self.root.mkdir(parents=True, exist_ok=True)
         self.keep_wavs = keep_wavs
+        self.emotion_map = emotion_map  # path to the user's emotion_map.yaml, or None for defaults
         self.lock = threading.RLock()
         self.jobs = {}
         self.cancel_flags = set()
@@ -194,6 +196,12 @@ class JobStore:
             'device': self.default_device,
             'readalong': 'word',
             'epub_size': None,
+            'annotate': False,
+            'annotate_only': False,
+            'ollama_url': None,
+            'ollama_model': None,
+            'annotation': None,         # {'done': n, 'total': m} while the LLM pass runs
+            'annotations_size': None,
             'chapters': [
                 {
                     'index': c.chapter_index,
@@ -220,7 +228,10 @@ class JobStore:
             self.save(job)
         return job
 
-    def start(self, job_id, voice, speed, chapter_indexes, device=None, readalong='word'):
+    def start(self, job_id, voice, speed, chapter_indexes, device=None, readalong='word', annotation=None):
+        """annotation: None, or {'annotate': bool, 'annotate_only': bool, 'ollama_url': str, 'ollama_model': str}."""
+        annotation = annotation or {}
+        annotate = bool(annotation.get('annotate') or annotation.get('annotate_only'))
         with self.lock:
             job = self.get(job_id)
             if job['state'] in ACTIVE_STATES:
@@ -235,6 +246,9 @@ class JobStore:
             for c in job['chapters']:
                 c['selected'] = c['index'] in wanted
                 c['status'] = 'planned' if c['selected'] else ''
+            job.update(annotate=annotate, annotate_only=bool(annotation.get('annotate_only')),
+                       ollama_url=annotation.get('ollama_url') or None, ollama_model=annotation.get('ollama_model') or None,
+                       annotation=None)
             job.update(voice=voice, speed=speed, device=device, readalong=readalong or None, epub_size=None,
                        state='queued', message='', progress=0, eta=None,
                        processed_chars=0, queued_at=time.time(), started_at=None, finished_at=None,
@@ -334,9 +348,12 @@ class JobStore:
                         job['eta'] = (stats.total_chars - stats.processed_chars) / (done / elapsed)
                     else:
                         job['eta'] = None
+                elif name == 'CORE_ANNOTATION_PROGRESS':
+                    job['annotation'] = {'done': kw['done'], 'total': kw['total']}
+                    job['message'] = f"Annotating emotions: paragraph {kw['done']} of {kw['total']}"
                 elif name == 'CORE_FINISHED':
                     job['message'] = 'Finishing…'
-                if name != 'CORE_PROGRESS' or time.time() - last_save[0] > 5:
+                if name not in ('CORE_PROGRESS', 'CORE_ANNOTATION_PROGRESS') or time.time() - last_save[0] > 5:
                     last_save[0] = time.time()
                     self.save(job)
 
@@ -349,12 +366,29 @@ class JobStore:
             book = epub.read_epub(str(epub_path))
             document_chapters = core.find_document_chapters_and_extract_texts(book)
             selected = [c for c in document_chapters if chapter_by_index[c.chapter_index]['selected']]
+            if job.get('annotate'):
+                print(f"Emotion annotation: model={job.get('ollama_model') or '(default)'} "
+                      f"url={job.get('ollama_url') or '(default)'} only={job.get('annotate_only')}")
+            sidecar = out_dir / 'book.annotations.json'
             core.main(str(epub_path), job['voice'], False, job['speed'], output_folder=str(out_dir),
                       selected_chapters=selected, post_event=post_event, device=job['device'],
-                      readalong=job.get('readalong'))
+                      readalong=job.get('readalong'), annotate=job.get('annotate', False),
+                      annotate_only=job.get('annotate_only', False), ollama_url=job.get('ollama_url'),
+                      ollama_model=job.get('ollama_model'), emotion_map=self.emotion_map, annotations_path=sidecar)
             m4b = out_dir / 'book.m4b'
             readalong_epub = out_dir / 'book_readalong.epub'
             with self.lock:
+                if sidecar.exists():
+                    job['annotations_size'] = sidecar.stat().st_size
+                if job.get('annotate_only'):
+                    for c in job['chapters']:
+                        if c['status'] in ('planned', 'running'):
+                            c['status'] = 'annotated'
+                    if sidecar.exists() and sidecar.stat().st_mtime >= job['started_at']:
+                        job.update(state='done', progress=100, eta=None, message='', output_size=None)
+                    else:
+                        job.update(state='failed', message='No annotations were written. See the log.')
+                    return
                 for c in job['chapters']:
                     if c['status'] in ('planned', 'running'):
                         c['status'] = 'skipped'  # core skips near-empty chapters without an event
@@ -367,7 +401,7 @@ class JobStore:
                         else:
                             job['message'] = 'The read-along EPUB could not be created. See the log for details.'
                     if not self.keep_wavs:
-                        for f in list(out_dir.glob('*.wav')) + list(out_dir.glob('*.timing.json')):
+                        for f in [*out_dir.glob('*.wav'), *out_dir.glob('*.timing.json'), *out_dir.glob('*.fingerprint')]:
                             f.unlink()
                 else:
                     job.update(state='failed', message='No .m4b was produced. See the log for ffmpeg errors.')

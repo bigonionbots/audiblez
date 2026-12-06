@@ -6,11 +6,13 @@ services:
     ports:
       - "8300:8000"   # host:container
     volumes:
-      - ./data:/data              # uploaded books, job state, generated .m4b files
+      - ./data:/data              # uploaded books, job state, generated .m4b files, emotion_map.yaml
     environment:
       AUDIBLEZ_DEVICE: auto       # default device for new books: auto | cuda:0 | cuda:1 | cpu
       AUDIBLEZ_KEEP_WAVS: "0"     # '1' keeps per-chapter .wav files after the .m4b is built
       HF_HUB_OFFLINE: "1"         # model and voices are baked into the image
+      OLLAMA_URL: http://ollama:11434        # emotion annotation pass (optional)
+      OLLAMA_MODEL: qwen2.5:7b-instruct
     restart: unless-stopped
     deploy:
       resources:
@@ -20,3 +22,26 @@ services:
               count: all          # expose every GPU; pick one per book in the UI
               # device_ids: ["0", "1"]   # or expose only specific GPUs (see `nvidia-smi -L`)
               capabilities: [gpu]
+
+  # Local LLM for the optional emotion annotation pass. Pull a model once with:
+  #   docker exec ollama ollama pull qwen2.5:7b-instruct
+  ollama:
+    image: ollama/ollama:0.40.21
+    container_name: ollama
+    ports:
+      - "127.0.0.1:11434:11434"   # reachable from the host for the CLI, not from the LAN
+    volumes:
+      - ollama:/root/.ollama      # downloaded models
+    environment:
+      OLLAMA_KEEP_ALIVE: 30m
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["1"]   # RTX 3060 (12 GB); Kokoro needs ~1.5 GB, a 7B model ~5 GB
+              capabilities: [gpu]
+
+volumes:
+  ollama:

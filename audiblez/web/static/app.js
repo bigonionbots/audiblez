@@ -124,6 +124,10 @@ async function selectJob(id) {
     speed: job.speed || Number(localStorageGet('speed')) || 1,
     device: pickDevice(job),
     readalong: job.state === 'draft' ? (localStorageGet('readalong') || 'word') : (job.readalong || 'off'),
+    annotate: job.state === 'draft' ? localStorageGet('annotate') === '1' : !!job.annotate,
+    annotateOnly: job.state === 'draft' ? false : !!job.annotate_only,
+    ollamaUrl: job.ollama_url || localStorageGet('ollama_url') || info.ollama.url,
+    ollamaModel: job.ollama_model || localStorageGet('ollama_model') || info.ollama.model,
     selected: new Set(job.chapters.filter(c => c.selected).map(c => c.index)),
   };
   settingsOpen = job.state !== 'done';
@@ -180,6 +184,7 @@ function buildView() {
   raSel.value = edit.readalong === 'sentence' ? 'word' : edit.readalong;
   raSel.onchange = () => { edit.readalong = raSel.value; localStorageSet('readalong', raSel.value); updateReadalongHint(); updateSummary(); };
   updateReadalongHint();
+  setupEmotionBox(root);
 
   const speed = $('[data-field=speed]', root), out = $('[data-field=speed-out]', root);
   speed.value = edit.speed; out.textContent = `${Number(edit.speed).toFixed(2)}×`;
@@ -197,6 +202,55 @@ function buildView() {
 
   root.addEventListener('click', onViewClick);
   $('details.log-card', root).addEventListener('toggle', e => { if (e.target.open) refreshLog(); });
+}
+
+function setupEmotionBox(root) {
+  const box = $('.emotion-box', root);
+  const annotate = $('[data-field=annotate]', root), only = $('[data-field=annotate-only]', root);
+  const url = $('[data-field=ollama-url]', root), model = $('[data-field=ollama-model]', root);
+  $('.emotion-map-path', root).textContent = info.emotion_map;
+  annotate.checked = edit.annotate; only.checked = edit.annotateOnly;
+  url.value = edit.ollamaUrl; model.value = edit.ollamaModel;
+  const sync = () => {
+    box.classList.toggle('off', !edit.annotate);
+    updateReadalongHint(); updateSummary();
+  };
+  annotate.onchange = () => {
+    edit.annotate = annotate.checked; localStorageSet('annotate', annotate.checked ? '1' : '0');
+    if (edit.annotate && !$('#ollama-models option', root)) refreshModels();
+    sync();
+  };
+  only.onchange = () => { edit.annotateOnly = only.checked; updateSummary(); };
+  url.onchange = () => { edit.ollamaUrl = url.value.trim(); localStorageSet('ollama_url', edit.ollamaUrl); refreshModels(); };
+  model.onchange = () => { edit.ollamaModel = model.value.trim(); localStorageSet('ollama_model', edit.ollamaModel); };
+  $('[data-field=annotations-upload]', root).onchange = e => { const f = e.target.files[0]; if (f) uploadAnnotations(f); e.target.value = ''; };
+  sync();
+  if (edit.annotate) refreshModels();
+}
+
+async function refreshModels() {
+  if (!view) return;
+  const hint = $('.models-hint', view), list = $('#ollama-models', view);
+  hint.textContent = 'Checking Ollama…';
+  try {
+    const res = await api(`/api/ollama/models?url=${encodeURIComponent(edit.ollamaUrl)}`);
+    list.replaceChildren(...res.models.map(m => new Option(m, m)));
+    const has = res.models.includes(edit.ollamaModel) || res.models.includes(`${edit.ollamaModel}:latest`);
+    hint.textContent = res.models.length === 0 ? 'Ollama is running but has no models. Pull one with: ollama pull qwen2.5:7b-instruct'
+      : has ? `✓ Ollama is up · ${res.models.length} model${res.models.length > 1 ? 's' : ''} installed`
+      : `⚠ "${edit.ollamaModel}" is not installed. Available: ${res.models.join(', ')}`;
+  } catch (e) {
+    hint.textContent = `⚠ ${e.message}`;
+  }
+}
+
+async function uploadAnnotations(file) {
+  const fd = new FormData(); fd.append('file', file);
+  try {
+    current = await api(`/api/jobs/${current.id}/annotations`, { method: 'PUT', body: fd });
+    updateView();
+    alert('Annotations uploaded. Start the book again to synthesize with your edits (no LLM calls for unchanged paragraphs).');
+  } catch (e) { alert(`Upload failed: ${e.message}`); }
 }
 
 function updateDeviceHint() {
@@ -237,6 +291,7 @@ function onViewClick(e) {
     'sel-all': () => setSelection(current.chapters.map(c => c.index)),
     'sel-none': () => setSelection([]),
     'sel-auto': () => setSelection(current.chapters.filter(c => c.auto).map(c => c.index)),
+    'refresh-models': refreshModels,
   };
   if (actions[act]) { if (act !== 'download') e.preventDefault(); actions[act](); }
 }
@@ -273,13 +328,38 @@ function updateView() {
     $('[data-stat=chars]', root).textContent = `${fmtInt(j.processed_chars)} / ${fmtInt(j.total_chars)} chars`;
     $('[data-stat=rate]', root).textContent = j.chars_per_sec ? `${fmtInt(j.chars_per_sec)} chars/s` : '';
     $('[data-stat=eta]', root).textContent = j.state === 'running' ? `ETA ${j.eta ? fmtDuration(j.eta) : 'measuring…'}` : '';
+    const annotating = j.state === 'running' && j.annotation && !j.processed_chars && j.annotation.done < j.annotation.total;
+    if (annotating) {
+      const pct = Math.floor(100 * j.annotation.done / Math.max(1, j.annotation.total));
+      $('.status-title', root).innerHTML = `<span class="spinner"></span> Annotating emotions with ${escapeHtml(j.ollama_model || info.ollama.model)}`;
+      $('.bar .fill', status).style.width = `${pct}%`;
+      $('[data-stat=progress]', root).textContent = `${pct}%`;
+      $('[data-stat=chars]', root).textContent = `${j.annotation.done} / ${j.annotation.total} paragraphs`;
+      $('[data-stat=rate]', root).textContent = '';
+      $('[data-stat=eta]', root).textContent = j.annotate_only ? '' : 'audio starts after this';
+    }
     $('[data-act=cancel]', root).textContent = j.state === 'queued' ? 'Remove from queue' : 'Cancel';
   }
 
   // result
   const result = $('[data-part=result]', root);
   result.hidden = j.state !== 'done';
-  if (j.state === 'done') {
+  const annBtn = $('[data-act=download-annotations]', root);
+  annBtn.hidden = !j.annotations_size;
+  annBtn.href = `/api/jobs/${j.id}/annotations`;
+  $('.annotation-file', root).hidden = !j.annotations_size;
+  $('[data-act=download-annotations-2]', root).href = `/api/jobs/${j.id}/annotations`;
+  $('.annotation-file-info', root).textContent = j.annotations_size ? `Annotation file: ${fmtBytes(j.annotations_size)}` : '';
+  const audioReady = j.state === 'done' && !!j.output_size;
+  $('[data-act=download]', root).hidden = !audioReady;
+  $('.player', root).hidden = !audioReady;
+  $('.result-title', root).textContent = audioReady ? 'Your audiobook is ready' : 'Annotations ready';
+  if (j.state === 'done' && !audioReady) {
+    const took = j.finished_at && j.started_at ? ` · took ${fmtDuration(j.finished_at - j.started_at)}` : '';
+    $('.result-info', root).textContent = `${fmtBytes(j.annotations_size)} annotation file · ${j.ollama_model || info.ollama.model}${took}. ` +
+      'Edit it if you like, then untick "Annotate only" and start again to generate the audio.';
+  }
+  if (audioReady) {
     const player = $('.player', root);
     const src = `/api/jobs/${j.id}/audio?v=${Math.round(j.finished_at || 0)}`;
     if (!player.src.endsWith(src)) player.src = src;
@@ -289,7 +369,7 @@ function updateView() {
     epubBtn.href = `/api/jobs/${j.id}/epub`;
     epubBtn.title = j.epub_size ? `${fmtBytes(j.epub_size)} · ${j.readalong} highlighting` : '';
     const took = j.finished_at && j.started_at ? ` · generated in ${fmtDuration(j.finished_at - j.started_at)}` : '';
-    $('.result-info', root).textContent = `${fmtBytes(j.output_size)}` + (j.epub_size ? ` + ${fmtBytes(j.epub_size)} read-along EPUB` : '') + ` · voice ${j.voice} · ${Number(j.speed).toFixed(2)}×${took}` + (j.device_name ? ` on ${j.device_name}` : '');
+    $('.result-info', root).textContent = `${fmtBytes(j.output_size)}` + (j.epub_size ? ` + ${fmtBytes(j.epub_size)} read-along EPUB` : '') + (j.annotate ? ' · emotion-annotated' : '') + ` · voice ${j.voice} · ${Number(j.speed).toFixed(2)}×${took}` + (j.device_name ? ` on ${j.device_name}` : '');
   }
 
   // error / cancelled
@@ -342,7 +422,7 @@ function renderChapters() {
     td2.append(name, prev);
     const td3 = document.createElement('td'); td3.className = 'c-num'; td3.textContent = fmtInt(c.chars);
     const td4 = document.createElement('td');
-    const statusText = { done: '✓ done', running: '● reading', planned: 'planned', skipped: 'skipped (empty)' }[c.status] || '';
+    const statusText = { done: '✓ done', running: '● reading', planned: 'planned', skipped: 'skipped (empty)', annotated: '✎ annotated' }[c.status] || '';
     td4.innerHTML = `<span class="st ${c.status}">${statusText}</span>`;
     tr.append(td0, td1, td2, td3, td4);
     if (canEdit) {
@@ -365,7 +445,9 @@ function updateSummary() {
   // Audio length: roughly 15 chars per second of speech at 1x.
   const audio = chars / 15 / (edit.speed || 1);
   $('.selection-summary', view).textContent = chosen.length
-    ? `${chosen.length} of ${current.chapters.length} sections · ${fmtInt(chars)} chars · ≈${fmtDuration(audio)} of audio · roughly ${fmtDuration(secs)} to generate on ${isGpuDevice(edit.device) ? 'GPU' : 'CPU'}` + (edit.readalong !== 'off' ? ' · + read-along EPUB' : '')
+    ? `${chosen.length} of ${current.chapters.length} sections · ${fmtInt(chars)} chars · ≈${fmtDuration(audio)} of audio · roughly ${fmtDuration(secs)} to generate on ${isGpuDevice(edit.device) ? 'GPU' : 'CPU'}` +
+      (edit.annotate && edit.annotateOnly ? ' · annotation only, no audio'
+        : (edit.annotate ? ' · + emotion annotation pass first' : '') + (edit.readalong !== 'off' ? ' · + read-along EPUB' : ''))
     : 'Select at least one section.';
   $('[data-act=start]', view).disabled = chosen.length === 0;
 }
@@ -376,7 +458,12 @@ async function startJob() {
   try {
     current = await api(`/api/jobs/${current.id}/start`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ voice: edit.voice, speed: edit.speed, chapters: [...edit.selected], device: edit.device, readalong: edit.readalong }),
+      body: JSON.stringify({
+        voice: edit.voice, speed: edit.speed, chapters: [...edit.selected], device: edit.device,
+        readalong: edit.annotate && edit.annotateOnly ? 'off' : edit.readalong,
+        annotate: edit.annotate, annotate_only: edit.annotate && edit.annotateOnly,
+        ollama_url: edit.ollamaUrl, ollama_model: edit.ollamaModel,
+      }),
     });
     lastRowsKey = '';
     updateView();

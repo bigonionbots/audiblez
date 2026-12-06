@@ -24,7 +24,8 @@ EVENTS = {
     'CORE_PROGRESS': NewEvent(),
     'CORE_CHAPTER_STARTED': NewEvent(),
     'CORE_CHAPTER_FINISHED': NewEvent(),
-    'CORE_FINISHED': NewEvent()
+    'CORE_FINISHED': NewEvent(),
+    'CORE_ANNOTATION_PROGRESS': NewEvent(),  # only emitted when annotate=True (not used by this GUI)
 }
 
 border = 5

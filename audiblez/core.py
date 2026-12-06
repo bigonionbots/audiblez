@@ -71,10 +71,20 @@ def set_espeak_library():
 
 
 def main(file_path, voice, pick_manually, speed, output_folder='.',
-         max_chapters=None, max_sentences=None, selected_chapters=None, post_event=None, device=None, readalong=None):
+         max_chapters=None, max_sentences=None, selected_chapters=None, post_event=None, device=None, readalong=None,
+         annotate=False, annotate_only=False, ollama_url=None, ollama_model=None, emotion_map=None,
+         annotations_path=None, llm_engine=None, chapter_numbers=None):
     """readalong: None, or 'word' / 'sentence' / 'paragraph' to also write <book>_readalong.epub
     (EPUB 3 Media Overlays) with that highlighting granularity. Word timings exist only for
-    English voices; other languages fall back to sentence highlighting."""
+    English voices; other languages fall back to sentence highlighting.
+
+    annotate: run the emotion annotation pass (a local LLM via Ollama labels each paragraph's
+    narration/dialogue spans) and render each span with its own voice blend, speed, gain and
+    pauses (see emotion.py). Annotations are cached in <book>.annotations.json in the output
+    folder (or annotations_path). annotate_only: write that file and stop, without audio.
+    emotion_map: path to a YAML/JSON emotion map (defaults: emotion_map.default.yaml).
+    llm_engine: an engine object to use instead of Ollama (see llm_ollama.py).
+    chapter_numbers: 1-based numbers from the chapter table, to select chapters directly."""
     if post_event: post_event('CORE_STARTED')
     load_spacy()
     if output_folder != '.':
@@ -96,6 +106,11 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
 
     document_chapters = find_document_chapters_and_extract_texts(book)
 
+    if chapter_numbers:
+        bad = [n for n in chapter_numbers if not 1 <= n <= len(document_chapters)]
+        if bad:
+            raise ValueError(f'Chapter numbers out of range (1-{len(document_chapters)}): {bad}')
+        selected_chapters = [document_chapters[n - 1] for n in sorted(set(chapter_numbers))]
     if not selected_chapters:
         if pick_manually is True:
             selected_chapters = pick_chapters(document_chapters)
@@ -112,6 +127,17 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
             c.ra_zip_path = ra.chapter_zip_path(file_path, c.file_name)
             _, c.ra_blocks = ra.extract_blocks(ra.read_zip_member(file_path, c.ra_zip_path))
             c.extracted_text = ra.blocks_tts_text(c.ra_blocks)
+
+    annotate = annotate or annotate_only
+    if annotate:
+        from audiblez import annotations as ann, emotion
+        emap = emotion.EmotionMap.load(emotion_map)  # validate the config before the long LLM pass
+        store = run_annotation_pass(file_path, title, creator, selected_chapters, output_folder, annotations_path,
+                                    llm_engine, ollama_url, ollama_model, post_event)
+        if annotate_only:
+            print(f'Annotations written to {store.path} (annotate-only: no audio generated)')
+            if post_event: post_event('CORE_FINISHED')
+            return
     texts = [c.extracted_text for c in selected_chapters]
 
     has_ffmpeg = shutil.which('ffmpeg') is not None
@@ -130,6 +156,8 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
     set_espeak_library()
     # device: None = auto (CUDA if available), or e.g. 'cpu', 'cuda', 'cuda:1'
     pipeline = KPipeline(lang_code=voice[0], repo_id='hexgrad/Kokoro-82M', device=device)  # a for american or b for british etc.
+    if annotate:
+        blender = emotion.VoiceBlender(pipeline)
 
     chapter_wav_files = []
     readalong_chapters = []  # (zip path, wav path, timing path)
@@ -138,6 +166,17 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
         text = chapter.extracted_text
         xhtml_file_name = chapter.get_name().replace(' ', '_').replace('/', '_').replace('\\', '_')
         chapter_wav_path = Path(output_folder) / filename.replace(extension, f'_chapter_{i}_{voice}_{xhtml_file_name}.wav')
+        if annotate:
+            # Separate name so plain and annotated runs never reuse each other's audio, plus a
+            # fingerprint of the annotations, map, voice and speed so edits trigger regeneration.
+            chapter_wav_path = chapter_wav_path.with_name(chapter_wav_path.stem + '.emo.wav')
+            fingerprint_path = chapter_wav_path.with_suffix('.fingerprint')
+            chapter_ann = ann.chapter_spans(store, chapter.chapter_index + 1, chapter.emo_paragraphs)
+            fingerprint = emotion.chapter_fingerprint(emap, chapter_ann, voice, speed)
+            if chapter_wav_path.exists() and not (fingerprint_path.exists()
+                                                  and fingerprint_path.read_text() == fingerprint):
+                print(f'Annotations or emotion map changed for chapter {i}, regenerating')
+                chapter_wav_path.unlink()
         chapter_wav_files.append(chapter_wav_path)
         timing_path = chapter_wav_path.with_suffix('.timing.json')
         if readalong:
@@ -157,7 +196,16 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
         intro = f'{title} – {creator}.\n\n' if i == 1 else ''
         start_time = time.time()
         if post_event: post_event('CORE_CHAPTER_STARTED', chapter_index=chapter.chapter_index)
-        if readalong:
+        if annotate:
+            used = {}
+            # With readalong, record timings too, in the same format readalong.synthesize_chapter uses.
+            timing = {'version': 1, 'digest': ra.blocks_digest(chapter.ra_blocks)} if readalong else None
+            audio_segments = emotion.synthesize_chapter(
+                pipeline, blender, emap, chapter.emo_paragraphs, chapter_ann, voice, speed, intro_text=intro or None,
+                on_progress=lambda n: advance_progress(stats, n, post_event), max_sentences=max_sentences, stats=used,
+                timing=timing)
+            print(f'Chapter {i} spans by emotion: ' + ', '.join(f'{e} {c}' for e, c in sorted(used.items(), key=lambda x: -x[1])))
+        elif readalong:
             audio_segments, timing = ra.synthesize_chapter(
                 pipeline, chapter.ra_blocks, voice, speed, intro_text=intro or None, max_sentences=max_sentences,
                 on_progress=lambda n: advance_progress(stats, n, post_event))
@@ -170,6 +218,8 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
             soundfile.write(chapter_wav_path, final_audio, sample_rate)
             if readalong:
                 ra.save_timing(timing_path, timing)
+            if annotate:
+                fingerprint_path.write_text(fingerprint)
             end_time = time.time()
             delta_seconds = end_time - start_time
             chars_per_sec = len(text) / delta_seconds
@@ -197,6 +247,31 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
                 traceback.print_exc(file=sys.stdout)
                 print('Read-along EPUB could not be created (the .m4b is fine).')
         if post_event: post_event('CORE_FINISHED')
+
+
+def run_annotation_pass(file_path, title, creator, selected_chapters, output_folder, annotations_path=None,
+                        llm_engine=None, ollama_url=None, ollama_model=None, post_event=None):
+    """Segment the selected chapters and annotate any paragraph not already in the sidecar.
+    Sets chapter.emo_paragraphs (and extracted_text, for stats) and returns the store."""
+    from audiblez import annotations as ann, segmenter, readalong as ra
+    chapters = []
+    for c in selected_chapters:
+        zip_path = ra.chapter_zip_path(file_path, c.file_name)
+        c.emo_paragraphs = segmenter.paragraphs_from_xhtml(ra.read_zip_member(file_path, zip_path))
+        c.extracted_text = '\n'.join(p.text for p in c.emo_paragraphs)
+        # Keyed by the 1-based '#' shown in the chapter table (and accepted by --chapters).
+        chapters.append((c.chapter_index + 1, c.get_name(), c.emo_paragraphs))
+    path = Path(annotations_path) if annotations_path else \
+        Path(output_folder) / (Path(file_path).stem + '.annotations.json')
+    store = ann.AnnotationStore(path, book={'title': title, 'creator': creator, 'file': Path(file_path).name})
+    if llm_engine is None:
+        from audiblez.llm_ollama import OllamaEngine
+        llm_engine = OllamaEngine(url=ollama_url, model=ollama_model)
+    n_par = sum(len(ps) for _, _, ps in chapters)
+    print(f'Emotion annotation: {len(chapters)} chapters, {n_par} paragraphs, sidecar {path}')
+    totals = ann.annotate_book(chapters, llm_engine, store, post_event=post_event)
+    print('Annotation totals: ' + ', '.join(f'{k} {v}' for k, v in sorted(totals.items())))
+    return store
 
 
 def find_cover(book):
