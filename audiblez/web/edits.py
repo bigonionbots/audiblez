@@ -70,16 +70,7 @@ def build_edited_epub(src, dst, edits):
     replaced = {}
     for ch in chapters.values():
         zip_path = ra.chapter_zip_path(src, ch['name'])
-        root, blocks = ra.extract_blocks(ra.read_zip_member(src, zip_path))
-        for b, text in ch['blocks'].items():
-            b = int(b)
-            if not 0 <= b < len(blocks):
-                continue
-            el = blocks[b].element
-            for child in list(el):
-                el.remove(child)
-            el.text = text
-        replaced[zip_path] = ra.etree.tostring(root.getroottree(), encoding='utf-8', xml_declaration=True)
+        replaced[zip_path] = chapter_xhtml(src, ch['name'], ch['blocks'])
     tmp = dst.with_suffix('.tmp')
     with zipfile.ZipFile(src) as zin, zipfile.ZipFile(tmp, 'w') as zout:
         zout.writestr(zipfile.ZipInfo('mimetype'), b'application/epub+zip', compress_type=zipfile.ZIP_STORED)
@@ -89,6 +80,24 @@ def build_edited_epub(src, dst, edits):
             zout.writestr(info, replaced.get(info.filename, zin.read(info.filename)), compress_type=info.compress_type)
     os.replace(tmp, dst)
     return dst
+
+
+def chapter_xhtml(epub_path, file_name, overrides):
+    """One section's XHTML with the overrides ({block index: text}) applied, as bytes."""
+    zip_path = ra.chapter_zip_path(epub_path, file_name)
+    raw = ra.read_zip_member(epub_path, zip_path)
+    if not overrides:
+        return raw
+    root, blocks = ra.extract_blocks(raw)
+    for b, text in overrides.items():
+        b = int(b)
+        if not 0 <= b < len(blocks):
+            continue
+        el = blocks[b].element
+        for child in list(el):
+            el.remove(child)
+        el.text = text
+    return ra.etree.tostring(root.getroottree(), encoding='utf-8', xml_declaration=True)
 
 
 def stale_outputs(out_dir, file_name):

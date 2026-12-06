@@ -45,13 +45,19 @@
       <div class="muted small td-meta"></div>
     </div>
     <div class="td-actions">
+      <div class="seg td-views" role="tablist" hidden>
+        <button type="button" data-td="view-text" role="tab" aria-selected="true">Text</button>
+        <button type="button" data-td="view-emotions" role="tab" aria-selected="false">Emotions</button>
+      </div>
       <button class="btn small td-lock" data-td="lock" aria-pressed="false">🔒 Locked</button>
       <button class="btn ghost small danger" data-td="revert-all">↺ Revert section</button>
       <button class="btn ghost small" data-td="close" aria-label="Close">✕</button>
     </div>
   </div>
   <div class="td-notice small" hidden></div>
+  <div class="td-legend" hidden></div>
   <div class="td-body"></div>
+  <div class="emo-pop" hidden role="dialog" aria-label="Annotation"></div>
   <div class="td-foot" hidden>
     <span class="muted small td-dirty"></span>
     <button class="btn ghost small" data-td="discard">Discard changes</button>

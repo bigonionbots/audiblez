@@ -277,6 +277,57 @@ def put_chapter_text(job_id: str, chapter_index: int, req: ChapterEdits):
     return {'job': job | _extras(job), 'text': store.chapter_text(job_id, chapter_index)}
 
 
+@app.get('/api/jobs/{job_id}/chapters/{chapter_index}/annotations')
+def get_chapter_annotations(job_id: str, chapter_index: int):
+    _job_or_404(job_id)
+    try:
+        return store.chapter_annotations(job_id, chapter_index)
+    except KeyError:
+        raise HTTPException(404, 'Section not found')
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
+def _annotation_action(job_id, chapter_index, action, block, **kw):
+    from audiblez.llm_ollama import LLMError
+    _job_or_404(job_id)
+    try:
+        return store.edit_annotation(job_id, chapter_index, action, block, **kw)
+    except KeyError as e:
+        raise HTTPException(404, str(e).strip("'"))
+    except LLMError as e:
+        raise HTTPException(502, str(e))
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
+class SpanEdit(BaseModel):
+    span: int
+    emotion: str | None = None
+    intensity: float | None = None
+    pause_after_ms: int | None = None
+    speaker: str | None = None
+    clear_speaker: bool = False   # set the speaker to null
+
+
+@app.put('/api/jobs/{job_id}/chapters/{chapter_index}/annotations/{block}')
+def put_span(job_id: str, chapter_index: int, block: int, req: SpanEdit):
+    fields = {k: v for k, v in req.model_dump().items() if v is not None and k not in ('span', 'clear_speaker')}
+    if req.clear_speaker:
+        fields['speaker'] = None
+    return _annotation_action(job_id, chapter_index, 'update', block, span_index=req.span, fields=fields)
+
+
+@app.post('/api/jobs/{job_id}/chapters/{chapter_index}/annotations/{block}/revert')
+def revert_annotation(job_id: str, chapter_index: int, block: int):
+    return _annotation_action(job_id, chapter_index, 'revert', block)
+
+
+@app.post('/api/jobs/{job_id}/chapters/{chapter_index}/annotations/{block}/reannotate')
+def reannotate(job_id: str, chapter_index: int, block: int):
+    return _annotation_action(job_id, chapter_index, 'reannotate', block)
+
+
 @app.get('/api/jobs/{job_id}/annotations')
 def get_annotations(job_id: str):
     job = _job_or_404(job_id)

@@ -326,6 +326,46 @@ class JobStore:
             self.save(job)
             return job
 
+    # ---------- emotion annotations of a section ----------
+
+    def _chapter(self, job, chapter_index):
+        ch = next((c for c in job['chapters'] if c['index'] == chapter_index), None)
+        if ch is None:
+            raise KeyError(chapter_index)
+        return ch
+
+    def chapter_annotations(self, job_id, chapter_index):
+        from audiblez.web import annotation_edits
+        job = self.get(job_id)
+        return annotation_edits.chapter_view(self.dir(job_id), self._chapter(job, chapter_index))
+
+    def edit_annotation(self, job_id, chapter_index, action, block, **kw):
+        """action: 'update' (span_index, fields), 'revert' or 'reannotate'. Refused while the job runs,
+        because the running job owns the sidecar."""
+        from audiblez.web import annotation_edits as ae
+        with self.lock:
+            job = self.get(job_id)
+            if job['state'] in ACTIVE_STATES:
+                raise ValueError('Wait for the job to finish (or cancel it) before editing annotations')
+            ch = self._chapter(job, chapter_index)
+        job_dir = self.dir(job_id)
+        if action == 'update':
+            view = ae.update_span(job_dir, ch, block, kw['span_index'], kw['fields'])
+        elif action == 'revert':
+            view = ae.revert_paragraph(job_dir, ch, block)
+        elif action == 'reannotate':
+            from audiblez.llm_ollama import OllamaEngine
+            engine = OllamaEngine(url=job.get('ollama_url'), model=job.get('ollama_model'))
+            view = ae.reannotate_paragraph(job_dir, ch, block, engine)
+        else:
+            raise ValueError(f'Unknown action {action}')
+        sidecar = ae.sidecar_path(job_dir)
+        with self.lock:
+            if sidecar.exists():
+                job['annotations_size'] = sidecar.stat().st_size
+                self.save(job)
+        return view
+
     def delete(self, job_id):
         with self.lock:
             job = self.get(job_id)

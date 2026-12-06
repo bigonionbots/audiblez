@@ -456,13 +456,16 @@ function renderChapters() {
 }
 
 // ---------- section text viewer ----------
-const tv = { jobId: null, index: null, data: null, unlocked: false, draft: {} };  // draft: block -> text
+const tv = { jobId: null, index: null, data: null, unlocked: false, draft: {},  // draft: block -> text
+             view: 'text', ann: null, filter: null, reviewPos: -1 };
 
 function tvActive() { return current && ACTIVE.includes(current.state); }
 
 async function openTextViewer(index) {
   const dlg = $('#text-dialog');
   tv.jobId = current.id; tv.index = index; tv.unlocked = false; tv.draft = {};
+  tv.view = 'text'; tv.ann = null; tv.filter = null; tv.reviewPos = -1;
+  closePop();
   $('.td-body', dlg).innerHTML = '<p class="muted td-empty"><span class="spinner"></span> Loading…</p>';
   $('.td-name', dlg).textContent = (current.chapters.find(c => c.index === index) || {}).name || '';
   $('.td-meta', dlg).textContent = '';
@@ -473,7 +476,14 @@ async function openTextViewer(index) {
     $('.td-body', dlg).innerHTML = `<p class="td-empty">Could not load the text: ${escapeHtml(e.message)}</p>`;
     return;
   }
+  await tvLoadAnnotations();
   renderTextViewer();
+}
+
+async function tvLoadAnnotations() {
+  try { tv.ann = await api(`/api/jobs/${tv.jobId}/chapters/${tv.index}/annotations`); }
+  catch (e) { tv.ann = null; console.warn('annotations', e); }
+  if (!tv.ann || !tv.ann.available) tv.view = 'text';
 }
 
 function tvCurrent(p) { return p.block in tv.draft ? tv.draft[p.block] : p.text; }
@@ -494,16 +504,35 @@ function renderTextViewer() {
   lock.title = active ? 'The book is being generated; text can be edited once it finishes or is cancelled'
     : tv.unlocked ? 'Lock the text again' : 'Unlock to edit this section’s text';
   $('[data-td=revert-all]', dlg).disabled = active || (!edited && !tvDirtyCount());
+  const emotions = tv.view === 'emotions';
+  const views = $('.td-views', dlg);
+  views.hidden = !(tv.ann && tv.ann.available);
+  $('[data-td=view-text]', dlg).setAttribute('aria-selected', String(!emotions));
+  $('[data-td=view-emotions]', dlg).setAttribute('aria-selected', String(emotions));
+  $('[data-td=view-emotions]', dlg).disabled = tvDirtyCount() > 0;
+  $('[data-td=view-emotions]', dlg).title = tvDirtyCount() ? 'Save or discard your text changes first' : 'Review and edit the emotion annotations';
+  $('[data-td=revert-all]', dlg).hidden = emotions;
+  if (emotions) lock.title = active ? 'The book is being generated; annotations can be edited once it finishes'
+    : tv.unlocked ? 'Lock the annotations again' : 'Unlock to edit annotations';
   const notice = $('.td-notice', dlg);
-  notice.hidden = !(active || (edited && current.state === 'done'));
-  notice.textContent = active ? 'This book is being generated, so its text can’t be changed right now.'
-    : 'Edited text is used the next time you start this book (Change & re-run).';
+  if (emotions) {
+    notice.hidden = !(active || !tv.ann.annotated);
+    notice.textContent = active ? 'This book is being generated, so annotations can’t be changed right now.'
+      : 'This section hasn’t been annotated yet. Run the book with emotion annotation, or annotate paragraphs here one by one.';
+  } else {
+    notice.hidden = !(active || (edited && current.state === 'done'));
+    notice.textContent = active ? 'This book is being generated, so its text can’t be changed right now.'
+      : 'Edited text is used the next time you start this book (Change & re-run).';
+  }
 
   const body = $('.td-body', dlg);
+  closePop();
+  $('.td-legend', dlg).hidden = !emotions;
   if (!d.paragraphs.length) { body.innerHTML = '<p class="muted td-empty">This section has no text.</p>'; }
+  else if (emotions) { renderLegend(); body.replaceChildren(...d.paragraphs.map(p => renderEmoParagraph(p, active))); applyEmoFilter(); }
   else body.replaceChildren(...d.paragraphs.map(p => renderTvParagraph(p, active)));
   const dirty = tvDirtyCount();
-  $('.td-foot', dlg).hidden = !tv.unlocked;
+  $('.td-foot', dlg).hidden = !tv.unlocked || emotions;
   $('.td-dirty', dlg).textContent = dirty ? `${dirty} unsaved change${dirty > 1 ? 's' : ''}` : 'No unsaved changes';
   $('[data-td=save]', dlg).disabled = !dirty;
   $('[data-td=discard]', dlg).disabled = !dirty;
@@ -566,6 +595,222 @@ async function tvSave(paragraphTexts) {
   });
   tv.data = res.text;
   if (current && current.id === tv.jobId) { current = res.job; lastRowsKey = ''; updateView(); }
+  await tvLoadAnnotations();  // edited paragraphs now show as needing re-annotation
+}
+
+// ---------- Emotions view ----------
+const EMO_LABEL = e => e[0].toUpperCase() + e.slice(1);
+
+function emoTooltip(s, v) {
+  if (v.state === 'stale' || v.state === 'missing') return 'Not annotated for the current text';
+  const who = s.type === 'dialogue' ? (s.speaker || 'unknown speaker') : 'narration';
+  const parts = [`${who} · ${s.emotion} ${Number(s.intensity).toFixed(1)}`];
+  if (s.pause_after_ms) parts.push(`pause ${s.pause_after_ms} ms`);
+  if (s.flags && s.flags.length) parts.push(`⚑ ${s.flags.join(', ')}`);
+  return parts.join(' · ');
+}
+
+function renderEmoParagraph(p, active) {
+  const wrap = document.createElement('div');
+  wrap.className = 'td-para';
+  wrap.dataset.block = p.block;
+  const v = tv.ann.blocks[p.block];
+  const para = document.createElement('p');
+  wrap.append(para);
+  if (!v) {  // not narrated: a scene-break line, or a removed paragraph
+    para.textContent = p.text || '(removed: this paragraph won’t be read)';
+    para.className = 'muted';
+    return wrap;
+  }
+  wrap.classList.add(v.state);
+  const text = p.text;
+  const consistent = v.spans.every(sp => text.slice(sp.start, sp.end) === sp.text);
+  let pos = 0;
+  v.spans.forEach((sp, k) => {
+    if (consistent && sp.start > pos) para.append(text.slice(pos, sp.start));
+    else if (!consistent && k) para.append(' ');
+    const el = document.createElement('span');
+    const annotated = v.state === 'ok' || v.state === 'invalid';
+    const emo = annotated ? sp.emotion : 'neutral';
+    el.className = `emo ${emo === 'neutral' ? 'neutral' : ''}` + (sp.flags && sp.flags.length ? ' flagged' : '');
+    el.style.setProperty('--emo', `var(--emo-${emo})`);
+    // Light tints, so long passages stay readable; narration fainter than dialogue.
+    const strength = (0.07 + 0.30 * (annotated ? sp.intensity : 0)) * (sp.type === 'narration' ? 0.65 : 1);
+    el.style.setProperty('--a', strength.toFixed(3));
+    el.dataset.block = p.block; el.dataset.k = k; el.dataset.emotion = emo;
+    el.textContent = sp.text;
+    el.title = emoTooltip(sp, v);
+    para.append(el);
+    if (annotated && sp.pause_after_ms >= tv.ann.long_pause_ms) {
+      const tick = document.createElement('span');
+      tick.className = 'pause-tick'; tick.title = `${sp.pause_after_ms} ms pause`;
+      para.append(tick);
+    }
+    pos = sp.end;
+  });
+  if (consistent && pos < text.length) para.append(text.slice(pos));
+
+  const notes = [];
+  const btn = (label, td, disabled) => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'link-btn'; b.textContent = label; b.dataset.td = td; b.dataset.block = p.block;
+    b.disabled = !!disabled; return b;
+  };
+  const canEdit = tv.unlocked && !active;
+  if (v.state === 'stale') notes.push('Text edited since it was annotated; it will be re-annotated on the next run.', btn('↻ Re-annotate now', 'reannotate', !canEdit));
+  if (v.state === 'missing') notes.push('Not annotated yet.', btn('↻ Annotate now', 'reannotate', !canEdit));
+  for (const f of v.flags || []) { const w = document.createElement('span'); w.className = 'warn'; w.textContent = `⚑ ${f}`; notes.push(w); }
+  if (v.has_llm_original) notes.push('hand-edited', btn('↺ Revert to LLM annotation', 'revert-llm', active));
+  if (v.flags && v.flags.length) wrap.classList.add('para-flagged');
+  if (notes.length) {
+    const n = document.createElement('div'); n.className = 'ann-note';
+    n.append(...notes.map(x => typeof x === 'string' ? Object.assign(document.createElement('span'), { textContent: x }) : x));
+    wrap.append(n);
+  }
+  return wrap;
+}
+
+function renderLegend() {
+  const leg = $('.td-legend', $('#text-dialog'));
+  const counts = tv.ann.counts || {};
+  const chips = tv.ann.emotions.filter(e => counts[e]).map(e => {
+    const c = document.createElement('button');
+    c.type = 'button'; c.className = `emo-chip ${e === 'neutral' ? 'neutral' : ''}` + (tv.filter === e ? ' active' : '');
+    c.style.setProperty('--emo', `var(--emo-${e})`);
+    c.dataset.td = 'filter'; c.dataset.emo = e;
+    c.title = tv.filter === e ? 'Show all emotions' : `Show only ${e}`;
+    c.innerHTML = `<span class="dot"></span>${EMO_LABEL(e)} <span class="n">${counts[e]}</span>`;
+    return c;
+  });
+  const parts = [...chips];
+  if (!chips.length) parts.push(Object.assign(document.createElement('span'), { className: 'muted small', textContent: 'No annotations in this section yet.' }));
+  parts.push(Object.assign(document.createElement('span'), { className: 'spacer' }));
+  if (tv.ann.review_count) {
+    const r = document.createElement('button');
+    r.type = 'button'; r.className = 'emo-chip review' + (tv.filter === 'review' ? ' active' : '');
+    r.dataset.td = 'filter'; r.dataset.emo = 'review';
+    r.title = 'Dialogue without a speaker, paragraphs where the LLM failed, invalid or outdated annotations';
+    r.innerHTML = `⚑ Needs review <span class="n">${tv.ann.review_count}</span>`;
+    const next = document.createElement('button');
+    next.type = 'button'; next.className = 'btn ghost small'; next.dataset.td = 'next-review'; next.textContent = 'Next ›';
+    parts.push(r, next);
+  }
+  leg.replaceChildren(...parts);
+}
+
+function applyEmoFilter() {
+  const body = $('.td-body', $('#text-dialog'));
+  body.querySelectorAll('.emo').forEach(el => {
+    const dim = tv.filter === 'review' ? !el.classList.contains('flagged') && !el.closest('.para-flagged, .stale, .missing')
+      : tv.filter ? el.dataset.emotion !== tv.filter : false;
+    el.classList.toggle('dim', dim);
+  });
+}
+
+function nextReview() {
+  const body = $('.td-body', $('#text-dialog'));
+  const items = [...body.querySelectorAll('.emo.flagged, .td-para.para-flagged, .td-para.stale')];
+  if (!items.length) return;
+  tv.reviewPos = (tv.reviewPos + 1) % items.length;
+  const el = items[tv.reviewPos];
+  el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  const target = el.classList.contains('emo') ? el : el.querySelector('.emo') || el;
+  target.classList.remove('flash'); void target.offsetWidth; target.classList.add('flash');
+}
+
+// ---------- annotation popover ----------
+let popTarget = null;
+
+function closePop() {
+  const pop = $('.emo-pop', $('#text-dialog'));
+  if (pop) pop.hidden = true;
+  if (popTarget) popTarget.classList.remove('selected');
+  popTarget = null;
+}
+
+function openPop(el) {
+  const dlg = $('#text-dialog'), pop = $('.emo-pop', dlg);
+  closePop();
+  popTarget = el; el.classList.add('selected');
+  const block = Number(el.dataset.block), k = Number(el.dataset.k);
+  const v = tv.ann.blocks[block], sp = v.spans[k];
+  const canEdit = tv.unlocked && !tvActive();
+  const head = `<div class="pop-head"><strong>${sp.type === 'dialogue' ? 'Dialogue' : 'Narration'}</strong>
+    <button type="button" class="btn ghost small" data-td="pop-close" aria-label="Close">✕</button></div>
+    <div class="pop-quote">${escapeHtml(sp.text)}</div>`;
+  if (v.state === 'stale' || v.state === 'missing') {
+    pop.innerHTML = head + `<p class="hint">${v.state === 'stale' ? 'The text of this paragraph changed since it was annotated.' : 'This paragraph has not been annotated.'}</p>
+      <div class="pop-foot"><button type="button" class="btn small" data-td="reannotate" data-block="${block}" ${canEdit ? '' : 'disabled'}>↻ Annotate now</button></div>
+      ${canEdit ? '' : '<p class="hint">🔒 Unlock to edit.</p>'}`;
+  } else {
+    const dis = canEdit ? '' : 'disabled';
+    const chips = tv.ann.emotions.map(e => `<button type="button" class="emo-chip ${e === 'neutral' ? 'neutral' : ''}" style="--emo: var(--emo-${e})"
+      data-pop-emo="${e}" aria-pressed="${e === sp.emotion}" ${dis}><span class="dot"></span>${EMO_LABEL(e)}</button>`).join('');
+    const speakers = tv.ann.speakers.map(n => `<option value="${escapeHtml(n)}"></option>`).join('');
+    pop.innerHTML = head +
+      (sp.flags && sp.flags.length ? `<div class="pop-flags">⚑ ${escapeHtml(sp.flags.join(', '))}</div>` : '') +
+      (v.flags && v.flags.length ? `<div class="pop-flags">⚑ ${escapeHtml(v.flags.join(', '))}</div>` : '') +
+      `<div class="chips">${chips}</div>
+      <label>Intensity <input type="range" min="0" max="1" step="0.05" value="${sp.intensity}" data-pop="intensity" ${dis}>
+        <output>${Number(sp.intensity).toFixed(2)}</output></label>
+      <label>Pause after <input type="number" min="0" max="5000" step="50" value="${sp.pause_after_ms}" data-pop="pause" ${dis}><span class="hint">ms</span></label>
+      ${sp.type === 'dialogue' ? `<label>Speaker <input type="text" list="pop-speakers" value="${escapeHtml(sp.speaker || '')}" placeholder="unknown" data-pop="speaker" ${dis}><span></span></label>
+        <datalist id="pop-speakers">${speakers}</datalist>` : ''}
+      <div class="pop-foot">
+        <button type="button" class="btn ghost small" data-td="reannotate" data-block="${block}" ${dis} title="Ask the LLM again for this paragraph">↻ Re-annotate</button>
+        ${v.has_llm_original ? `<button type="button" class="btn ghost small" data-td="revert-llm" data-block="${block}" ${tvActive() ? 'disabled' : ''}>↺ LLM version</button>` : ''}
+        <button type="button" class="btn primary small" data-td="pop-save" ${dis}>Save</button>
+      </div>
+      ${canEdit ? '' : '<p class="hint">🔒 Unlock to edit.</p>'}`;
+    pop.dataset.emotion = sp.emotion;
+    const range = $('[data-pop=intensity]', pop);
+    range.oninput = () => { range.nextElementSibling.textContent = Number(range.value).toFixed(2); };
+  }
+  pop.dataset.block = block; pop.dataset.k = k;
+  pop.hidden = false;
+  // Position under the clicked passage, inside the dialog.
+  const d = dlg.getBoundingClientRect(), r = el.getClientRects()[0] || el.getBoundingClientRect();
+  const left = Math.max(12, Math.min(r.left - d.left, d.width - pop.offsetWidth - 12));
+  let top = r.bottom - d.top + 6;
+  if (top + pop.offsetHeight > d.height - 8) top = Math.max(8, r.top - d.top - pop.offsetHeight - 6);
+  pop.style.left = `${left}px`; pop.style.top = `${top}px`;
+}
+
+async function popSave() {
+  const pop = $('.emo-pop', $('#text-dialog'));
+  const block = Number(pop.dataset.block), k = Number(pop.dataset.k);
+  const sp = tv.ann.blocks[block].spans[k];
+  const body = { span: k };
+  if (pop.dataset.emotion !== sp.emotion) body.emotion = pop.dataset.emotion;
+  const inten = Number($('[data-pop=intensity]', pop).value);
+  if (Math.abs(inten - sp.intensity) > 1e-9) body.intensity = inten;
+  const pause = Math.round(Number($('[data-pop=pause]', pop).value) || 0);
+  if (pause !== sp.pause_after_ms) body.pause_after_ms = pause;
+  const spk = $('[data-pop=speaker]', pop);
+  if (spk) {
+    const name = spk.value.trim();
+    if (name && name !== sp.speaker) body.speaker = name;
+    if (!name && sp.speaker) body.clear_speaker = true;
+  }
+  if (Object.keys(body).length === 1) { closePop(); return; }
+  await api(`/api/jobs/${tv.jobId}/chapters/${tv.index}/annotations/${block}`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  await tvLoadAnnotations();
+  renderTextViewer();
+}
+
+async function annotationAction(kind, block, button) {
+  const label = button ? button.textContent : '';
+  if (button) { button.disabled = true; button.innerHTML = '<span class="spinner"></span> Working…'; }
+  try {
+    await api(`/api/jobs/${tv.jobId}/chapters/${tv.index}/annotations/${block}/${kind}`, { method: 'POST' });
+    await tvLoadAnnotations();
+    renderTextViewer();
+  } catch (e) {
+    alert(`${kind === 'reannotate' ? 'Re-annotating' : 'Reverting'} failed: ${e.message}`);
+    if (button) { button.disabled = false; button.textContent = label; }
+  }
 }
 
 function tvEditsWith(overrides) {
@@ -599,11 +844,34 @@ function setupTextViewer() {
   const dlg = $('#text-dialog');
   dlg.addEventListener('click', async (e) => {
     if (e.target === dlg) { tvClose(); return; }  // click on the backdrop
+    const chip = e.target.closest('[data-pop-emo]');
+    if (chip && !chip.disabled) {
+      const pop = chip.closest('.emo-pop');
+      pop.dataset.emotion = chip.dataset.popEmo;
+      pop.querySelectorAll('[data-pop-emo]').forEach(c => c.setAttribute('aria-pressed', String(c === chip)));
+      return;
+    }
     const b = e.target.closest('[data-td]');
-    if (!b || b.disabled) return;
+    if (!b) {
+      const span = e.target.closest('.emo');
+      if (span && tv.view === 'emotions') openPop(span);
+      else if (!e.target.closest('.emo-pop')) closePop();
+      return;
+    }
+    if (b.disabled) return;
     const act = b.dataset.td;
     try {
       if (act === 'close') tvClose();
+      else if (act === 'view-text' || act === 'view-emotions') { tv.view = act === 'view-text' ? 'text' : 'emotions'; renderTextViewer(); }
+      else if (act === 'filter') { tv.filter = tv.filter === b.dataset.emo ? null : b.dataset.emo; tv.reviewPos = -1; renderLegend(); applyEmoFilter(); }
+      else if (act === 'next-review') nextReview();
+      else if (act === 'pop-close') closePop();
+      else if (act === 'pop-save') await popSave();
+      else if (act === 'reannotate') await annotationAction('reannotate', b.dataset.block, b);
+      else if (act === 'revert-llm') {
+        if (!confirm('Replace your edits to this paragraph’s annotation with the LLM’s version?')) return;
+        await annotationAction('revert', b.dataset.block, b);
+      }
       else if (act === 'lock') {
         if (tv.unlocked && tvDirtyCount() && !confirm('Lock again and discard your unsaved changes?')) return;
         tv.unlocked = !tv.unlocked;
@@ -619,7 +887,11 @@ function setupTextViewer() {
       }
     } catch (err) { alert(err.message); }
   });
-  dlg.addEventListener('cancel', (e) => { e.preventDefault(); tvClose(); });  // Esc key
+  dlg.addEventListener('cancel', (e) => {  // Esc key: close the popover first, then the dialog
+    e.preventDefault();
+    if (popTarget) closePop(); else tvClose();
+  });
+  $('.td-body', dlg).addEventListener('scroll', closePop, { passive: true });
 }
 
 function tvClose() {

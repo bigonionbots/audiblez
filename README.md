@@ -136,6 +136,14 @@ In the web UI, the same options are under **Emotion annotation** in each book's 
 map is `data/emotion_map.yaml`, created from the defaults on first start. You can also download the
 annotation file there, edit it and upload it again.
 
+To review annotations without touching JSON, open a section with **📖 Text** and switch to **Emotions**.
+Spans are tinted by emotion (deeper for higher intensity, fainter for narration), long pauses show as ticks,
+and the legend counts and filters each emotion. **⚑ Needs review** steps through dialogue without a speaker,
+paragraphs the LLM failed on, invalid entries, and paragraphs whose text changed since annotation (hatched;
+**Re-annotate now** asks Ollama for just that paragraph). Unlock the section and click a span to change its
+emotion, intensity, pause or speaker. A hand-edited paragraph keeps the LLM's version and can always be
+reverted to it. Edits change the chapter's fingerprint, so the next run re-voices only those chapters.
+
 **The annotation file** (`<book>.annotations.json`) is keyed by chapter number (the `#` column of the chapter table) and paragraph index (from 0) and stores a
 hash of each paragraph's text. Reruns reuse it without calling the LLM, an interrupted run resumes, and you can
 hand-edit it: an entry is only replaced when its paragraph's text changes. An invalid edit (say, an unknown

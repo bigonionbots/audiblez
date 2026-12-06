@@ -241,6 +241,54 @@ th.c-num { text-align: right; }
 .td-foot .td-dirty { margin-right: auto; }
 .td-empty { padding: 24px 0; text-align: center; }
 
+/* ---------- annotation editor (Emotions view) ---------- */
+:root {
+  --emo-happy: #e0a100; --emo-sad: #3b7ddd; --emo-angry: #e5484d; --emo-fearful: #8e4ec6;
+  --emo-tense: #12a594; --emo-tender: #e93d82; --emo-excited: #7cb518; --emo-somber: #8d7f72; --emo-whisper: #6f8090;
+  --emo-neutral: transparent;
+}
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.seg button { font: inherit; font-size: .8rem; font-weight: 600; padding: 4px 10px; border: none; background: transparent; color: var(--muted); cursor: pointer; }
+.seg button[aria-selected="true"] { background: var(--accent-soft); color: var(--accent); }
+.seg button:disabled { opacity: .5; cursor: not-allowed; }
+.td-legend { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px 18px; border-bottom: 1px solid var(--border); }
+.emo-chip { display: inline-flex; align-items: center; gap: 5px; font: inherit; font-size: .75rem; padding: 2px 8px; border-radius: 99px;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; }
+.emo-chip .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--emo); }
+.emo-chip.neutral .dot { background: transparent; border: 1px solid var(--muted); }
+.emo-chip .n { color: var(--muted); font-variant-numeric: tabular-nums; }
+.emo-chip.active { border-color: var(--text); box-shadow: inset 0 0 0 1px var(--text); }
+.emo-chip.review { border-style: dashed; border-color: var(--warn); color: var(--warn); }
+.emo-chip.review.active { background: var(--warn-soft); box-shadow: none; }
+.td-legend .spacer { flex: 1; }
+.emo { border-radius: 3px; padding: 1px 0; cursor: pointer;
+  background: color-mix(in srgb, var(--emo) calc(var(--a, .3) * 100%), transparent); box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+.emo:hover { outline: 1px solid color-mix(in srgb, var(--emo, var(--muted)) 70%, var(--text)); }
+.emo.neutral:hover { outline-color: var(--muted); }
+.emo.flagged { text-decoration: underline dotted var(--warn) 2px; text-underline-offset: 3px; }
+.emo.dim { background: transparent; }
+.emo.selected { outline: 2px solid var(--accent); }
+.emo.flash { animation: flash 1.2s ease; }
+@keyframes flash { 0%, 60% { outline: 3px solid var(--warn); } 100% { outline: 0 solid transparent; } }
+.pause-tick { display: inline-block; width: 2px; height: 1em; margin: 0 3px; vertical-align: -0.15em; background: var(--muted); opacity: .55; border-radius: 1px; }
+.td-para.stale p, .td-para.missing p { background: repeating-linear-gradient(-45deg, transparent 0 6px, var(--surface-2) 6px 12px); border-radius: 4px; }
+.td-para.para-flagged { border-left-color: var(--warn); }
+.td-para .ann-note { font-size: .78rem; color: var(--muted); margin-top: 4px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.td-para .ann-note .warn { color: var(--warn); }
+.text-dialog { position: relative; }
+.emo-pop { position: absolute; z-index: 10; width: 340px; max-width: calc(100% - 24px); background: var(--surface); border: 1px solid var(--border);
+  border-radius: 10px; box-shadow: 0 8px 30px rgba(0,0,0,.25); padding: 12px 14px; font-size: .85rem; }
+.emo-pop .pop-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+.emo-pop .pop-quote { color: var(--muted); font-size: .8rem; margin-bottom: 10px; max-height: 3.6em; overflow: hidden; }
+.emo-pop .chips { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 10px; }
+.emo-pop .chips .emo-chip[aria-pressed="true"] { border-color: var(--emo, var(--text)); background: color-mix(in srgb, var(--emo, var(--muted)) 22%, transparent); font-weight: 600; }
+.emo-pop label { display: grid; grid-template-columns: 110px 1fr auto; gap: 8px; align-items: center; margin-bottom: 8px; }
+.emo-pop input[type=number], .emo-pop input[type=text] { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; width: 100%; }
+.emo-pop input[type=range] { accent-color: var(--accent); }
+.emo-pop .pop-flags { color: var(--warn); font-size: .78rem; margin-bottom: 8px; }
+.emo-pop .pop-foot { display: flex; gap: 6px; justify-content: flex-end; margin-top: 6px; }
+.emo-pop .hint { color: var(--muted); font-size: .78rem; }
+
 /* ---------- emotion annotation ---------- */
 .emotion-box { border: 1px solid var(--border); border-radius: 8px; padding: 6px 14px 12px; margin: 0 0 14px; }
 .emotion-box legend { padding: 0 6px; }
