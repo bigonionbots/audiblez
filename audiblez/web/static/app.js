@@ -328,6 +328,16 @@ function updateView() {
     $('[data-stat=chars]', root).textContent = `${fmtInt(j.processed_chars)} / ${fmtInt(j.total_chars)} chars`;
     $('[data-stat=rate]', root).textContent = j.chars_per_sec ? `${fmtInt(j.chars_per_sec)} chars/s` : '';
     $('[data-stat=eta]', root).textContent = j.state === 'running' ? `ETA ${j.eta ? fmtDuration(j.eta) : 'measuring…'}` : '';
+    if (j.state === 'running' && j.building) {
+      const b = j.building;
+      const pct = b.step === 'epub' && b.total ? Math.floor(100 * b.done / b.total) : 100;
+      $('.status-title', root).innerHTML = `<span class="spinner"></span> ${b.step === 'epub' ? 'Building the read-along EPUB' : 'Building the audiobook'}`;
+      $('.bar .fill', status).style.width = `${pct}%`;
+      $('[data-stat=progress]', root).textContent = b.step === 'epub' && b.total ? `${b.done} / ${b.total} chapters` : 'audio done';
+      $('[data-stat=chars]', root).textContent = '';
+      $('[data-stat=rate]', root).textContent = '';
+      $('[data-stat=eta]', root).textContent = b.step === 'm4b' ? 'joining chapters and adding the cover…' : '';
+    }
     const annotating = j.state === 'running' && j.annotation && !j.processed_chars && j.annotation.done < j.annotation.total;
     if (annotating) {
       const pct = Math.floor(100 * j.annotation.done / Math.max(1, j.annotation.total));
@@ -402,7 +412,7 @@ function updateView() {
 function renderChapters() {
   const j = current;
   const canEdit = editable() && !(j.state === 'done' && !settingsOpen);
-  const key = JSON.stringify([canEdit, [...edit.selected], j.chapters.map(c => c.status)]);
+  const key = JSON.stringify([canEdit, [...edit.selected], j.chapters.map(c => [c.status, c.chars, c.edited || 0])]);
   if (key === lastRowsKey) return;
   lastRowsKey = key;
 
@@ -418,6 +428,14 @@ function renderChapters() {
     const td2 = document.createElement('td');
     const name = document.createElement('div'); name.className = 'ch-name'; name.textContent = c.name;
     if (c.auto) { const a = document.createElement('span'); a.className = 'ch-auto'; a.textContent = 'AUTO'; a.title = 'Detected as a chapter'; name.append(a); }
+    if (c.edited) { const e = document.createElement('span'); e.className = 'ch-edited'; e.textContent = `✎ ${c.edited} edited`; e.title = 'Paragraphs with edited text'; name.append(e); }
+    if (c.chars || c.edited) {
+      const tb = document.createElement('button');
+      tb.type = 'button'; tb.className = 'link-btn ch-text-btn'; tb.textContent = '📖 Text';
+      tb.title = 'View (and edit) the text of this section';
+      tb.onclick = (e) => { e.stopPropagation(); openTextViewer(c.index); };
+      name.append(tb);
+    }
     const prev = document.createElement('div'); prev.className = 'ch-preview'; prev.textContent = c.preview;
     td2.append(name, prev);
     const td3 = document.createElement('td'); td3.className = 'c-num'; td3.textContent = fmtInt(c.chars);
@@ -435,6 +453,180 @@ function renderChapters() {
     return tr;
   });
   tbody.replaceChildren(...rows);
+}
+
+// ---------- section text viewer ----------
+const tv = { jobId: null, index: null, data: null, unlocked: false, draft: {} };  // draft: block -> text
+
+function tvActive() { return current && ACTIVE.includes(current.state); }
+
+async function openTextViewer(index) {
+  const dlg = $('#text-dialog');
+  tv.jobId = current.id; tv.index = index; tv.unlocked = false; tv.draft = {};
+  $('.td-body', dlg).innerHTML = '<p class="muted td-empty"><span class="spinner"></span> Loading…</p>';
+  $('.td-name', dlg).textContent = (current.chapters.find(c => c.index === index) || {}).name || '';
+  $('.td-meta', dlg).textContent = '';
+  if (!dlg.open) dlg.showModal();
+  try {
+    tv.data = await api(`/api/jobs/${tv.jobId}/chapters/${index}/text`);
+  } catch (e) {
+    $('.td-body', dlg).innerHTML = `<p class="td-empty">Could not load the text: ${escapeHtml(e.message)}</p>`;
+    return;
+  }
+  renderTextViewer();
+}
+
+function tvCurrent(p) { return p.block in tv.draft ? tv.draft[p.block] : p.text; }
+function tvDirtyCount() { return tv.data ? tv.data.paragraphs.filter(p => p.block in tv.draft && tv.draft[p.block] !== p.text).length : 0; }
+
+function renderTextViewer() {
+  const dlg = $('#text-dialog'), d = tv.data;
+  const active = tvActive();
+  if (active) tv.unlocked = false;
+  const edited = d.paragraphs.filter(p => p.edited).length;
+  const chars = d.paragraphs.reduce((n, p) => n + tvCurrent(p).length, 0);
+  $('.td-name', dlg).textContent = d.name;
+  $('.td-meta', dlg).textContent = `${d.paragraphs.length} paragraphs · ${fmtInt(chars)} chars` + (edited ? ` · ${edited} edited` : '');
+  const lock = $('[data-td=lock]', dlg);
+  lock.textContent = tv.unlocked ? '🔓 Editing' : '🔒 Locked';
+  lock.setAttribute('aria-pressed', String(tv.unlocked));
+  lock.disabled = active;
+  lock.title = active ? 'The book is being generated; text can be edited once it finishes or is cancelled'
+    : tv.unlocked ? 'Lock the text again' : 'Unlock to edit this section’s text';
+  $('[data-td=revert-all]', dlg).disabled = active || (!edited && !tvDirtyCount());
+  const notice = $('.td-notice', dlg);
+  notice.hidden = !(active || (edited && current.state === 'done'));
+  notice.textContent = active ? 'This book is being generated, so its text can’t be changed right now.'
+    : 'Edited text is used the next time you start this book (Change & re-run).';
+
+  const body = $('.td-body', dlg);
+  if (!d.paragraphs.length) { body.innerHTML = '<p class="muted td-empty">This section has no text.</p>'; }
+  else body.replaceChildren(...d.paragraphs.map(p => renderTvParagraph(p, active)));
+  const dirty = tvDirtyCount();
+  $('.td-foot', dlg).hidden = !tv.unlocked;
+  $('.td-dirty', dlg).textContent = dirty ? `${dirty} unsaved change${dirty > 1 ? 's' : ''}` : 'No unsaved changes';
+  $('[data-td=save]', dlg).disabled = !dirty;
+  $('[data-td=discard]', dlg).disabled = !dirty;
+  if (tv.unlocked) body.querySelectorAll('textarea').forEach(autosize);
+}
+
+function autosize(t) { t.style.height = 'auto'; t.style.height = `${t.scrollHeight + 2}px`; }
+
+function renderTvParagraph(p, active) {
+  const wrap = document.createElement('div');
+  const text = tvCurrent(p);
+  const dirty = p.block in tv.draft && tv.draft[p.block] !== p.text;
+  wrap.className = 'td-para' + (dirty ? ' dirty' : p.edited ? ' edited' : '') + (!text ? ' removed' : '');
+  if (tv.unlocked) {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.spellcheck = true; ta.rows = 1;
+    ta.oninput = () => {
+      tv.draft[p.block] = ta.value;
+      autosize(ta);
+      const isDirty = ta.value !== p.text;
+      wrap.classList.toggle('dirty', isDirty);
+      wrap.classList.toggle('edited', !isDirty && p.edited);
+      const n = tvDirtyCount(), dlg = $('#text-dialog');
+      $('.td-dirty', dlg).textContent = n ? `${n} unsaved change${n > 1 ? 's' : ''}` : 'No unsaved changes';
+      $('[data-td=save]', dlg).disabled = !n;
+      $('[data-td=discard]', dlg).disabled = !n;
+      $('[data-td=revert-all]', dlg).disabled = false;
+    };
+    wrap.append(ta);
+  } else {
+    const para = document.createElement('p');
+    para.textContent = text || '(removed: this paragraph won’t be read)';
+    wrap.append(para);
+  }
+  const differs = text !== p.original;
+  if (differs || dirty) {
+    const tools = document.createElement('div'); tools.className = 'td-tools';
+    tools.append(dirty ? 'unsaved' : 'edited');
+    if (differs) {
+      const rv = document.createElement('button');
+      rv.type = 'button'; rv.className = 'link-btn'; rv.textContent = '↺ Revert to original';
+      rv.disabled = active;
+      rv.onclick = () => tvRevertParagraph(p);
+      const det = document.createElement('details');
+      det.innerHTML = '<summary>Show original</summary>';
+      const orig = document.createElement('div'); orig.className = 'td-original'; orig.textContent = p.original;
+      det.append(orig);
+      tools.append(rv, det);
+    }
+    wrap.append(tools);
+  }
+  return wrap;
+}
+
+async function tvSave(paragraphTexts) {
+  // paragraphTexts: block -> text for every paragraph that should differ from the original
+  const res = await api(`/api/jobs/${tv.jobId}/chapters/${tv.index}/text`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ paragraphs: paragraphTexts }),
+  });
+  tv.data = res.text;
+  if (current && current.id === tv.jobId) { current = res.job; lastRowsKey = ''; updateView(); }
+}
+
+function tvEditsWith(overrides) {
+  // Saved edits, then unsaved drafts, then `overrides`; keep only paragraphs that differ from the original.
+  const out = {};
+  for (const p of tv.data.paragraphs) {
+    let t = p.text;
+    if (p.block in tv.draft) t = tv.draft[p.block];
+    if (p.block in overrides) t = overrides[p.block];
+    if (t !== p.original) out[p.block] = t;
+  }
+  return out;
+}
+
+async function tvRevertParagraph(p) {
+  try {
+    if (tv.unlocked) {
+      // While editing, revert into the draft; Save makes it permanent.
+      tv.draft[p.block] = p.original;
+      renderTextViewer();
+      return;
+    }
+    const saved = {};
+    for (const q of tv.data.paragraphs) if (q.edited && q.block !== p.block) saved[q.block] = q.text;
+    await tvSave(saved);
+    renderTextViewer();
+  } catch (e) { alert(`Could not revert: ${e.message}`); }
+}
+
+function setupTextViewer() {
+  const dlg = $('#text-dialog');
+  dlg.addEventListener('click', async (e) => {
+    if (e.target === dlg) { tvClose(); return; }  // click on the backdrop
+    const b = e.target.closest('[data-td]');
+    if (!b || b.disabled) return;
+    const act = b.dataset.td;
+    try {
+      if (act === 'close') tvClose();
+      else if (act === 'lock') {
+        if (tv.unlocked && tvDirtyCount() && !confirm('Lock again and discard your unsaved changes?')) return;
+        tv.unlocked = !tv.unlocked;
+        if (!tv.unlocked) tv.draft = {};
+        renderTextViewer();
+      } else if (act === 'discard') { tv.draft = {}; renderTextViewer(); }
+      else if (act === 'save') { await tvSave(tvEditsWith({})); tv.draft = {}; renderTextViewer(); }
+      else if (act === 'revert-all') {
+        if (!confirm('Revert this whole section to the original text?')) return;
+        tv.draft = {};
+        await tvSave({});
+        renderTextViewer();
+      }
+    } catch (err) { alert(err.message); }
+  });
+  dlg.addEventListener('cancel', (e) => { e.preventDefault(); tvClose(); });  // Esc key
+}
+
+function tvClose() {
+  const dlg = $('#text-dialog');
+  if (tvDirtyCount() && !confirm('Close and discard your unsaved changes?')) return;
+  tv.draft = {}; tv.unlocked = false;
+  dlg.close();
 }
 
 function updateSummary() {
@@ -561,6 +753,7 @@ async function init() {
   info = await api('/api/info');
   renderDeviceBadge();
   setupUpload();
+  setupTextViewer();
   await refreshJobs();
   const id = location.hash.slice(1);
   if (id && jobs.some(j => j.id === id)) selectJob(id);

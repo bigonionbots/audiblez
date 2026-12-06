@@ -38,6 +38,27 @@
   </main>
 </div>
 
+<dialog id="text-dialog" class="text-dialog">
+  <div class="td-head">
+    <div class="td-title">
+      <h2 class="td-name"></h2>
+      <div class="muted small td-meta"></div>
+    </div>
+    <div class="td-actions">
+      <button class="btn small td-lock" data-td="lock" aria-pressed="false">🔒 Locked</button>
+      <button class="btn ghost small danger" data-td="revert-all">↺ Revert section</button>
+      <button class="btn ghost small" data-td="close" aria-label="Close">✕</button>
+    </div>
+  </div>
+  <div class="td-notice small" hidden></div>
+  <div class="td-body"></div>
+  <div class="td-foot" hidden>
+    <span class="muted small td-dirty"></span>
+    <button class="btn ghost small" data-td="discard">Discard changes</button>
+    <button class="btn primary small" data-td="save">Save</button>
+  </div>
+</dialog>
+
 <template id="tpl-job">
   <div class="book-head">
     <img class="cover" alt="">

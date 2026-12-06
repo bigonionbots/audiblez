@@ -26,6 +26,7 @@ EVENTS = {
     'CORE_CHAPTER_FINISHED': NewEvent(),
     'CORE_FINISHED': NewEvent(),
     'CORE_ANNOTATION_PROGRESS': NewEvent(),  # only emitted when annotate=True (not used by this GUI)
+    'CORE_BUILDING': NewEvent(),  # m4b / read-along EPUB assembly (not used by this GUI)
 }
 
 border = 5

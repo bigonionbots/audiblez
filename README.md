@@ -75,6 +75,8 @@ docker compose up -d --build
 ```
 
 Upload an `.epub`, pick a voice, speed and chapters (you can preview the voice first), and press Start.
+Click **📖 Text** on a section to read it. Unlock it to fix or remove paragraphs before generating; every edit
+can be reverted to the original, and the uploaded file itself is never changed.
 Jobs run one at a time in the background and their state is kept in `./data`, so you can close the browser.
 If the container restarts, unfinished jobs resume from the last completed chapter.
 When a book is done you can play the `.m4b` in the browser or download it.

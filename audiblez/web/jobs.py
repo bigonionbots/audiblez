@@ -248,7 +248,7 @@ class JobStore:
                 c['status'] = 'planned' if c['selected'] else ''
             job.update(annotate=annotate, annotate_only=bool(annotation.get('annotate_only')),
                        ollama_url=annotation.get('ollama_url') or None, ollama_model=annotation.get('ollama_model') or None,
-                       annotation=None)
+                       annotation=None, building=None)
             job.update(voice=voice, speed=speed, device=device, readalong=readalong or None, epub_size=None,
                        state='queued', message='', progress=0, eta=None,
                        processed_chars=0, queued_at=time.time(), started_at=None, finished_at=None,
@@ -269,6 +269,61 @@ class JobStore:
             elif job['state'] == 'running':
                 self.cancel_flags.add(job_id)
                 job['message'] = 'Cancelling…'
+            return job
+
+    # ---------- section text and edits ----------
+
+    def chapter_text(self, job_id, chapter_index):
+        """Paragraphs of a section: original text, current (possibly edited) text, edited flag."""
+        from audiblez.web import edits
+        job = self.get(job_id)
+        ch = next((c for c in job['chapters'] if c['index'] == chapter_index), None)
+        if ch is None:
+            raise KeyError(chapter_index)
+        job_dir = self.dir(job_id)
+        originals = edits.original_paragraphs(job_dir / 'book.epub', ch['name'])
+        overrides = edits.chapter_edits(job_dir, chapter_index)
+        return {
+            'index': chapter_index, 'name': ch['name'],
+            'paragraphs': [{'block': b, 'original': text, 'text': overrides.get(str(b), text),
+                            'edited': str(b) in overrides} for b, text in enumerate(originals)],
+        }
+
+    def set_chapter_edits(self, job_id, chapter_index, texts):
+        """Replace a section's edits. texts: {block index: text}; paragraphs left out, or equal to
+        the original, are reverted. Updates the section's char count and preview, and deletes its
+        generated audio so the next run can't reuse audio for the old text."""
+        from audiblez.web import edits
+        with self.lock:
+            job = self.get(job_id)
+            if job['state'] in ACTIVE_STATES:
+                raise ValueError('Wait for the job to finish (or cancel it) before editing text')
+            ch = next((c for c in job['chapters'] if c['index'] == chapter_index), None)
+            if ch is None:
+                raise KeyError(chapter_index)
+            job_dir = self.dir(job_id)
+            originals = edits.original_paragraphs(job_dir / 'book.epub', ch['name'])
+            overrides = {}
+            for b, text in texts.items():
+                b = int(b)
+                if not 0 <= b < len(originals):
+                    raise ValueError(f'Paragraph {b} does not exist in this section')
+                if len(text or '') > edits.MAX_PARAGRAPH_CHARS:
+                    raise ValueError(f'Paragraph {b} is too long')
+                text = edits.normalize_override(text)
+                if text != originals[b]:
+                    overrides[str(b)] = text
+            data = edits.load_edits(job_dir)
+            data['chapters'][str(chapter_index)] = {'name': ch['name'], 'blocks': overrides}
+            edits.save_edits(job_dir, data)
+            current = [overrides.get(str(b), t) for b, t in enumerate(originals)]
+            spoken = [t for t in current if t]
+            ch['edited'] = len(overrides)
+            ch['chars'] = len('\n'.join(spoken))
+            ch['preview'] = ' '.join(spoken)[:160] + ('…' if len(' '.join(spoken)) > 160 else '')
+            for f in edits.stale_outputs(job_dir / 'out', ch['name']):
+                f.unlink()
+            self.save(job)
             return job
 
     def delete(self, job_id):
@@ -321,6 +376,10 @@ class JobStore:
         out_dir.mkdir(exist_ok=True)
         epub_path = job_dir / 'book.epub'
         chapter_by_index = {c['index']: c for c in job['chapters']}
+        from audiblez.web import edits as text_edits
+        user_edits = text_edits.load_edits(job_dir)
+        # Every mode runs from this copy; same file name, so outputs stay out/book.*
+        run_epub = text_edits.build_edited_epub(epub_path, job_dir / 'edited' / 'book.epub', user_edits)
         rate = {'t0': None, 'c0': 0}
         last_save = [0.0]
 
@@ -351,7 +410,14 @@ class JobStore:
                 elif name == 'CORE_ANNOTATION_PROGRESS':
                     job['annotation'] = {'done': kw['done'], 'total': kw['total']}
                     job['message'] = f"Annotating emotions: paragraph {kw['done']} of {kw['total']}"
+                elif name == 'CORE_BUILDING':
+                    job['building'] = {'step': kw['step'], 'done': kw.get('done'), 'total': kw.get('total')}
+                    if kw['step'] == 'm4b':
+                        job['message'] = 'Building the audiobook (.m4b)…'
+                    else:
+                        job['message'] = f"Building the read-along EPUB: chapter {kw['done'] + 1} of {kw['total']}"
                 elif name == 'CORE_FINISHED':
+                    job['building'] = None
                     job['message'] = 'Finishing…'
                 if name not in ('CORE_PROGRESS', 'CORE_ANNOTATION_PROGRESS') or time.time() - last_save[0] > 5:
                     last_save[0] = time.time()
@@ -363,14 +429,17 @@ class JobStore:
         try:
             print(f"\n=== Job started {time.strftime('%Y-%m-%d %H:%M:%S')} voice={job['voice']} "
                   f"speed={job['speed']} device={job['device']} ===")
-            book = epub.read_epub(str(epub_path))
+            n_edited = sum(len(c['blocks']) for c in user_edits['chapters'].values())
+            if n_edited:
+                print(f'Using {n_edited} edited paragraph(s) in {len(user_edits["chapters"])} section(s)')
+            book = epub.read_epub(str(run_epub))
             document_chapters = core.find_document_chapters_and_extract_texts(book)
             selected = [c for c in document_chapters if chapter_by_index[c.chapter_index]['selected']]
             if job.get('annotate'):
                 print(f"Emotion annotation: model={job.get('ollama_model') or '(default)'} "
                       f"url={job.get('ollama_url') or '(default)'} only={job.get('annotate_only')}")
             sidecar = out_dir / 'book.annotations.json'
-            core.main(str(epub_path), job['voice'], False, job['speed'], output_folder=str(out_dir),
+            core.main(str(run_epub), job['voice'], False, job['speed'], output_folder=str(out_dir),
                       selected_chapters=selected, post_event=post_event, device=job['device'],
                       readalong=job.get('readalong'), annotate=job.get('annotate', False),
                       annotate_only=job.get('annotate_only', False), ollama_url=job.get('ollama_url'),

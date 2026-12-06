@@ -251,6 +251,32 @@ def readalong_epub(job_id: str):
                         filename=_download_name(job)[:-4] + ' (read-along).epub')
 
 
+@app.get('/api/jobs/{job_id}/chapters/{chapter_index}/text')
+def get_chapter_text(job_id: str, chapter_index: int):
+    _job_or_404(job_id)
+    try:
+        return store.chapter_text(job_id, chapter_index)
+    except KeyError:
+        raise HTTPException(404, 'Section not found')
+
+
+class ChapterEdits(BaseModel):
+    # block index -> text. Paragraphs left out are reverted to the original; {} reverts the section.
+    paragraphs: dict[int, str] = Field(default_factory=dict)
+
+
+@app.put('/api/jobs/{job_id}/chapters/{chapter_index}/text')
+def put_chapter_text(job_id: str, chapter_index: int, req: ChapterEdits):
+    _job_or_404(job_id)
+    try:
+        job = store.set_chapter_edits(job_id, chapter_index, req.paragraphs)
+    except KeyError:
+        raise HTTPException(404, 'Section not found')
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    return {'job': job | _extras(job), 'text': store.chapter_text(job_id, chapter_index)}
+
+
 @app.get('/api/jobs/{job_id}/annotations')
 def get_annotations(job_id: str):
     job = _job_or_404(job_id)

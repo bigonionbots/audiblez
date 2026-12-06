@@ -195,12 +195,26 @@ class AnnotationStore:
     def entry(self, chapter_index, paragraph_index):
         return self.data['chapters'].get(str(chapter_index), {}).get('paragraphs', {}).get(str(paragraph_index))
 
+    def find_entry(self, chapter_index, paragraph):
+        """(paragraph key, entry) for this paragraph's text: at its own index if the hash
+        matches, otherwise any entry in the chapter with the same hash (paragraphs shift when
+        an earlier one is removed). (None, None) if not cached."""
+        h = text_hash(paragraph.text)
+        paras = self.data['chapters'].get(str(chapter_index), {}).get('paragraphs', {})
+        e = paras.get(str(paragraph.index))
+        if e and e.get('hash') == h:
+            return str(paragraph.index), e
+        for k, e in sorted(paras.items(), key=lambda kv: abs(int(kv[0]) - paragraph.index)):
+            if e.get('hash') == h:
+                return k, e
+        return None, None
+
     def lookup(self, chapter_index, paragraph, log=print):
         """Cached spans for a paragraph, or None if missing or its text changed.
         A hand-edited entry that fails validation is reported and returned as neutral
         (it is not overwritten, so the edit can be fixed)."""
-        e = self.entry(chapter_index, paragraph.index)
-        if not e or e.get('hash') != text_hash(paragraph.text):
+        _, e = self.find_entry(chapter_index, paragraph)
+        if not e:
             return None
         try:
             return validate_spans({'spans': e.get('spans')}, paragraph.spans)
@@ -269,7 +283,10 @@ def annotate_book(chapters, engine, store, post_event=None, log=print, progress=
                 spans = store.lookup(ci, p, log=say)
                 if spans is not None:
                     status_counts['cached'] += 1
-                    entry = store.entry(ci, p.index)
+                    key, entry = store.find_entry(ci, p)
+                    if key != str(p.index):  # paragraph moved: re-file it under its new index
+                        store.put(ci, name, p, entry['spans'], entry.get('status', 'ok'))
+                        entry = store.entry(ci, p.index)
                     if entry.get('scene_break_before') != p.scene_break_before:
                         entry['scene_break_before'] = p.scene_break_before  # keep the sidecar informative
                         store._dirty += 1

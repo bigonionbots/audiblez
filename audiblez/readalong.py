@@ -528,8 +528,8 @@ def _make_nav(opf_root, opf, zf, nav_path):
             f'<body><nav epub:type="toc" id="toc"><h1>Contents</h1>{ol(entries)}</nav></body></html>').encode('utf-8')
 
 
-def build_epub(epub_path, chapters, out_path, granularity='word', log=print):
-    """Write a read-along copy of epub_path.
+def build_epub(epub_path, chapters, out_path, granularity='word', log=print, on_progress=None):
+    """Write a read-along copy of epub_path. on_progress(done, total) is called per chapter.
 
     chapters: list of (zip_path, wav_path, timing_dict) in reading order.
     Returns the number of narrated chapters written."""
@@ -551,6 +551,8 @@ def build_epub(epub_path, chapters, out_path, granularity='word', log=print):
         total = 0.0
         narrated = 0
         for n, (xhtml_path, wav_path, timing) in enumerate(chapters, 1):
+            if on_progress:
+                on_progress(n - 1, len(chapters))
             item = items_by_path.get(xhtml_path)
             if item is None:
                 log(f'Read-along: {xhtml_path} is not in the manifest, skipping')

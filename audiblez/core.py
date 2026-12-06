@@ -233,6 +233,7 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
                 readalong_chapters.pop()
 
     if has_ffmpeg:
+        if post_event: post_event('CORE_BUILDING', step='m4b')
         create_index_file(title, creator, chapter_wav_files, output_folder)
         create_m4b(chapter_wav_files, filename, cover_image, output_folder)
         if readalong and readalong_chapters:
@@ -241,7 +242,9 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
                 ra.build_epub(file_path,
                               [(zp, wav, ra.load_timing(tp)) for zp, wav, tp in readalong_chapters],
                               Path(output_folder) / filename.replace(extension, '_readalong.epub'),
-                              granularity=readalong)
+                              granularity=readalong,
+                              on_progress=(lambda done, total: post_event('CORE_BUILDING', step='epub', done=done,
+                                                                          total=total)) if post_event else None)
             except Exception:
                 # The .m4b is already done, so don't lose it because the EPUB step failed.
                 traceback.print_exc(file=sys.stdout)
