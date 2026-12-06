@@ -73,7 +73,7 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
          max_chapters=None, max_sentences=None, selected_chapters=None, post_event=None, device=None, readalong=None,
          annotate=False, annotate_only=False, ollama_url=None, ollama_model=None, emotion_map=None,
          annotations_path=None, llm_engine=None, chapter_numbers=None, engine='kokoro', cast_path=None,
-         readalong_bitrate=None):
+         readalong_bitrate=None, devices=None):
     """readalong: None, or 'word' / 'sentence' / 'paragraph' to also write <book>_readalong.epub
     (EPUB 3 Media Overlays) with that highlighting granularity. Word timings exist only for
     English voices; other languages fall back to sentence highlighting. readalong_bitrate: AAC
@@ -82,7 +82,9 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
     annotate: run the emotion annotation pass (a local LLM via Ollama labels each paragraph's
     narration/dialogue spans) and render each span with its own voice blend, speed, gain and
     pauses (see emotion.py). Annotations are cached in <book>.annotations.json in the output
-    folder (or annotations_path). annotate_only: write that file and stop, without audio.
+    folder (or annotations_path). annotate_only: write that file and stop, without audio; with
+    engine='qwen' it also casts the characters and creates every voice's neutral reference clip
+    (a "prepare" run), so the cast can be reviewed and previewed before any audio is made.
     emotion_map: path to a YAML/JSON emotion map (defaults: emotion_map.default.yaml).
     llm_engine: an engine object to use instead of Ollama (see llm_ollama.py).
     chapter_numbers: 1-based numbers from the chapter table, to select chapters directly.
@@ -91,7 +93,12 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
     about 1x real time; see tts_qwen.py). With 'qwen' each line is cloned from a designed voice of
     its character (cast in <book>.cast.json, or cast_path), using the reference clip of its
     annotated emotion; without annotations the narrator reads everything. Undecided speakers are
-    cast automatically (by the LLM, when annotating). Reference clips live in <book>.voices/."""
+    cast automatically (by the LLM, when annotating). Reference clips live in <book>.voices/.
+    devices: with 'qwen', several devices (e.g. ['cuda:0', 'cuda:1']) clone chapters in parallel,
+    each taking the next pending chapter when it is free; `device` is used for everything else.
+
+    After the LLM work (annotation, casting) the Ollama model is unloaded, so its GPU memory is
+    free for the voices."""
     if engine not in ('kokoro', 'qwen'):
         raise ValueError(f"engine must be 'kokoro' or 'qwen', not {engine!r}")
     qwen = engine == 'qwen'
@@ -148,8 +155,15 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
                                     llm_engine, ollama_url, ollama_model, post_event)
         if annotate_only:
             print(f'Annotations written to {store.path} (annotate-only: no audio generated)')
+            if qwen:
+                prepare_voices(file_path, output_folder, cast_path, store, emap, llm_engine, ollama_url, ollama_model,
+                               device, language, post_event)
+            else:
+                release_llm(llm_engine, ollama_url, ollama_model)
             if post_event: post_event('CORE_FINISHED')
             return
+        if not qwen:
+            release_llm(llm_engine, ollama_url, ollama_model)
     if qwen:
         from vibetome import annotations as ann, emotion, tts_qwen
         emap = emotion.EmotionMap.load(emotion_map)
@@ -158,6 +172,8 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
             segment_chapters(file_path, selected_chapters)
         cast_file = Path(cast_path) if cast_path else tts_qwen.cast_path(output_folder, Path(file_path).stem)
         cast = prepare_cast(cast_file, store, llm_engine if annotate else None, ollama_url, ollama_model, annotate)
+        if annotate:
+            release_llm(llm_engine, ollama_url, ollama_model)
         bank = tts_qwen.VoiceBank(cast_file.with_name(cast_file.name.replace('.cast.json', '.voices')), cast,
                                   tts_qwen.qwen_settings(emap))
     texts = [c.extracted_text for c in selected_chapters]
@@ -169,7 +185,8 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
     stats = SimpleNamespace(
         total_chars=sum(map(len, texts)),
         processed_chars=0,
-        chars_per_sec=(tts_qwen.CHARS_PER_SEC if qwen else 500) if torch.cuda.is_available() else (2 if qwen else 50))
+        chars_per_sec=(tts_qwen.CHARS_PER_SEC * max(1, len(devices or [])) if qwen else 500)
+        if torch.cuda.is_available() else (2 if qwen else 50))
     print('Started at:', time.strftime('%H:%M:%S'))
     print(f'Total characters: {stats.total_chars:,}')
     print('Total words:', len(' '.join(texts).split()))
@@ -191,11 +208,10 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
             return tts_qwen.shared_model(device, 'design', lang)
         if bank.ensure(designer, needed):
             tts_qwen.release(device, 'design')  # make room for the cloning model
-        if needed:
-            print(f'Loading Qwen3-TTS Base on {device or "the default device"}...')
-            cloner = tts_qwen.shared_model(device, 'base', lang)
-            if readalong:
-                aligner = load_aligner(device)
+        todo = [(i, c) for i, c in enumerate(selected_chapters, start=1)
+                if getattr(c, 'qwen_needs_audio', False) and not (max_chapters and i > max_chapters)]
+        if todo:
+            synthesize_qwen_chapters(todo, devices or [device], bank, lang, readalong, stats, post_event)
     else:
         # device: None = auto (CUDA if available), or e.g. 'cpu', 'cuda', 'cuda:1'
         pipeline = KPipeline(lang_code=voice[0], repo_id='hexgrad/Kokoro-82M', device=device)  # a for american or b for british etc.
@@ -229,8 +245,9 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
         if readalong:
             readalong_chapters.append((chapter.ra_zip_path, chapter_wav_path, timing_path))
         if Path(chapter_wav_path).exists() and (not readalong or timing_path.exists()):
-            print(f'File for chapter {i} already exists. Skipping')
-            stats.processed_chars += len(text)
+            if not getattr(chapter, 'qwen_done', False):  # made just now by synthesize_qwen_chapters
+                print(f'File for chapter {i} already exists. Skipping')
+                stats.processed_chars += len(text)
             if post_event:
                 post_event('CORE_CHAPTER_FINISHED', chapter_index=chapter.chapter_index)
             continue
@@ -242,13 +259,8 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
             continue
         start_time = time.time()
         if post_event: post_event('CORE_CHAPTER_STARTED', chapter_index=chapter.chapter_index)
-        if qwen:
-            timing = {'version': 1, 'digest': ra.blocks_digest(chapter.ra_blocks)} if readalong else None
-            audio_segments = tts_qwen.synthesize_chapter(
-                cloner, bank, units, chapter.emo_paragraphs, timing=timing, aligner=aligner,
-                on_progress=lambda n: advance_progress(stats, n, post_event))
-            roles = sorted({u['role'].lstrip('@') for u in units})
-            print(f'Chapter {i}: {len(units)} lines, voices: {", ".join(roles)}')
+        if qwen:  # synthesize_qwen_chapters made every chapter that needed audio
+            raise RuntimeError(f'Chapter {i} has no audio after synthesis')
         elif annotate:
             used = {}
             # With readalong, record timings too, in the same format readalong.synthesize_chapter uses.
@@ -319,6 +331,105 @@ def segment_chapters(file_path, selected_chapters):
     return chapters
 
 
+def release_llm(llm_engine=None, ollama_url=None, ollama_model=None):
+    """Unload the Ollama model once the LLM work is done, so its GPU memory is free for voices."""
+    engine = llm_engine
+    if engine is None:
+        from vibetome.llm_ollama import OllamaEngine
+        engine = OllamaEngine(url=ollama_url, model=ollama_model)
+    unload = getattr(engine, 'unload', None)
+    if unload and unload():
+        print(f'Unloaded the LLM ({engine.model}) to free its GPU memory')
+
+
+def synthesize_qwen_chapters(chapters, devices, bank, lang, readalong, stats, post_event=None):
+    """Clone planned chapters (from plan_qwen_chapters) on one or more devices at once. Each device
+    loads its own Base model (and word aligner) and takes the next pending chapter, longest first, so
+    the devices finish together. A device that can't load sits the book out; a chapter that runs a
+    device out of memory goes back to the queue for another. Writes each chapter's wav, timing and
+    fingerprint, and sets chapter.qwen_done."""
+    import queue as queue_mod
+    import threading
+    from vibetome import readalong as ra, tts_qwen
+    todo = queue_mod.Queue()
+    for item in sorted(chapters, key=lambda ic: -sum(len(u['text']) for u in ic[1].qwen_units)):
+        todo.put(item)
+    lock, stop = threading.Lock(), threading.Event()
+    errors, active = [], []
+    parent = threading.get_ident()
+    devices = list(dict.fromkeys(devices))  # unique, in order
+
+    def event(name, **kw):
+        if post_event:
+            with lock:
+                post_event(name, **kw)
+
+    def progress(n):
+        with lock:
+            advance_progress(stats, n, post_event)
+
+    def worker(dev):
+        tee = sys.stdout if hasattr(sys.stdout, 'inherit') else None  # the web UI's per-job log
+        if tee:
+            tee.inherit(parent)
+        if dev and str(dev).startswith('cuda') and torch.cuda.is_available():
+            torch.cuda.set_device(torch.device(dev))  # per thread: otherwise this thread's work lands on cuda:0
+        try:
+            try:
+                print(f'Loading Qwen3-TTS Base on {dev or "the default device"}...')
+                cloner = tts_qwen.shared_model(dev, 'base', lang)
+                aligner = load_aligner(dev) if readalong else None
+            except Exception as e:
+                print(f'{dev}: could not load Qwen3-TTS ({type(e).__name__}: {e}); it sits this book out')
+                return
+            with lock:
+                active.append(dev)
+            while not stop.is_set():
+                try:
+                    i, chapter = todo.get_nowait()
+                except queue_mod.Empty:
+                    return
+                try:
+                    start = time.time()
+                    event('CORE_CHAPTER_STARTED', chapter_index=chapter.chapter_index)
+                    timing = {'version': 1, 'digest': ra.blocks_digest(chapter.ra_blocks)} if readalong else None
+                    audio = tts_qwen.synthesize_chapter(cloner, bank, chapter.qwen_units, chapter.emo_paragraphs,
+                                                        timing=timing, aligner=aligner, on_progress=progress)
+                    wav = chapter.qwen_wav
+                    soundfile.write(wav, np.concatenate(audio), sample_rate)
+                    if readalong:
+                        ra.save_timing(wav.with_suffix('.timing.json'), timing)
+                    wav.with_suffix('.fingerprint').write_text(chapter.qwen_fingerprint)
+                    chapter.qwen_done = True
+                    roles = sorted({u['role'].lstrip('@') for u in chapter.qwen_units})
+                    print(f'Chapter {i} done on {dev} in {time.time() - start:.0f}s: {len(chapter.qwen_units)} lines, '
+                          f'voices: {", ".join(roles)}')
+                    event('CORE_CHAPTER_FINISHED', chapter_index=chapter.chapter_index)
+                except torch.OutOfMemoryError:
+                    todo.put((i, chapter))
+                    print(f'{dev} ran out of GPU memory on chapter {i}; handing it to another device')
+                    return
+                except BaseException as e:  # including the web UI's cancel
+                    errors.append(e)
+                    stop.set()
+                    return
+        finally:
+            if tee:
+                tee.detach()
+
+    print(f'Cloning {len(chapters)} chapter(s) on {", ".join(d or "the default device" for d in devices)}')
+    threads = [threading.Thread(target=worker, args=(d,), name=f'qwen-{d}', daemon=True) for d in devices]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if errors:
+        raise errors[0]
+    if not todo.empty():
+        raise RuntimeError('No device could finish the remaining chapters (see the log: GPU memory?)'
+                           if active else 'No device could load Qwen3-TTS (see the log)')
+
+
 def prepare_cast(cast_file, store, llm_engine=None, ollama_url=None, ollama_model=None, use_llm=False):
     """Load the book's cast, decide annotated speakers it doesn't cover yet, save it."""
     from vibetome import tts_qwen
@@ -336,6 +447,32 @@ def prepare_cast(cast_file, store, llm_engine=None, ollama_url=None, ollama_mode
     for name, c in cast.characters.items():
         print(f'  {name} ({c.get("source", "user")}): {c["description"]}')
     return cast
+
+
+def prepare_voices(file_path, output_folder, cast_path, store, emap, llm_engine, ollama_url, ollama_model, device,
+                   language, post_event=None):
+    """The Qwen part of a prepare run: cast the annotated speakers, then make the neutral reference
+    clip of every voice (narrator, other characters, each character), so previews play at once and
+    the audio run starts cloning right away."""
+    from vibetome import tts_qwen
+    if post_event: post_event('CORE_BUILDING', step='cast')
+    cast_file = Path(cast_path) if cast_path else tts_qwen.cast_path(output_folder, Path(file_path).stem)
+    cast = prepare_cast(cast_file, store, llm_engine, ollama_url, ollama_model, use_llm=True)
+    release_llm(llm_engine, ollama_url, ollama_model)  # free its GPU memory before designing voices
+    bank = tts_qwen.VoiceBank(cast_file.with_name(cast_file.name.replace('.cast.json', '.voices')), cast,
+                              tts_qwen.qwen_settings(emap))
+    roles = [tts_qwen.NARRATOR, tts_qwen.OTHER] + list(cast.characters)
+    needed = {(r, 'neutral') for r in roles}
+    total = len(bank.missing(needed))
+    if post_event: post_event('CORE_BUILDING', step='voices', done=0, total=total)
+
+    def designer():
+        print(f'Loading Qwen3-TTS VoiceDesign on {device or "the default device"} to create {total} voice(s)...')
+        return tts_qwen.shared_model(device, 'design', tts_qwen.language_for(language))
+    progress = (lambda done, n: post_event('CORE_BUILDING', step='voices', done=done, total=n)) if post_event else None
+    if bank.ensure(designer, needed, on_progress=progress):
+        tts_qwen.release(device, 'design')
+    print(f'Voices ready: {len(roles)} ({len(cast.characters)} characters, the narrator and other characters)')
 
 
 def plan_qwen_chapters(chapters, max_chapters, max_sentences, title, creator, filename, extension, output_folder,
@@ -364,7 +501,9 @@ def plan_qwen_chapters(chapters, max_chapters, max_sentences, title, creator, fi
             wav.exists() and (not readalong or wav.with_suffix('.timing.json').exists()))
 
 
-ALIGNER_MIN_FREE_GB = 2.5
+# Free memory needed (after Qwen3-TTS has loaded) to put the ~1.2 GB aligner on the same GPU:
+# cloning itself peaks ~2-5 GB above the loaded model (6/700 batches on 8 GB cards, 12/1400 on 12 GB).
+ALIGNER_MIN_FREE_GB = 4.5
 
 
 def load_aligner(device):
@@ -372,19 +511,23 @@ def load_aligner(device):
     holding Qwen3-TTS) has less than ALIGNER_MIN_FREE_GB free, it runs on the CPU instead, which
     is slower (about a minute per chapter) but leaves generation the memory it needs."""
     from vibetome.align import Aligner
+    from vibetome.tts_qwen import _load_lock  # loading models in parallel threads breaks (meta tensors)
     if device != 'cpu' and torch.cuda.is_available():
         try:
             free = torch.cuda.mem_get_info(torch.device(device or 'cuda'))[0] / 2**30
             if free < ALIGNER_MIN_FREE_GB:
-                print(f'Word aligner on the CPU: only {free:.1f} GB free on {device or "the GPU"}')
-                return Aligner('cpu')
+                print(f'Word aligner on the CPU: {free:.1f} GB free on {device or "the GPU"} is needed for cloning')
+                with _load_lock:
+                    return Aligner('cpu')
         except Exception:
             pass
     try:
-        return Aligner(device)
+        with _load_lock:
+            return Aligner(device)
     except Exception as e:
         print(f'Word aligner could not load on {device} ({e}); using the CPU')
-        return Aligner('cpu')
+        with _load_lock:
+            return Aligner('cpu')
 
 
 def run_annotation_pass(file_path, title, creator, selected_chapters, output_folder, annotations_path=None,

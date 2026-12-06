@@ -11,6 +11,9 @@ services:
       VIBETOME_DEVICE: auto       # default device for new books: auto | cuda:0 | cuda:1 | cpu
       VIBETOME_KEEP_WAVS: "1"     # keep per-chapter audio so re-runs only redo changed chapters ("Free up space" in the UI deletes it)
       HF_HUB_OFFLINE: "1"         # Kokoro, Qwen3-TTS and the word aligner are baked into the image
+      TORCHINDUCTOR_CACHE_DIR: /data/cache/inductor   # compiled Qwen decoder kernels, kept across restarts
+      # VIBETOME_QWEN_BATCH: "12/1400"   # lines/characters per cloning batch (default: by GPU memory)
+      # VIBETOME_QWEN_COMPILE: auto      # torch.compile the audio decoder: auto (12-line batches) | on | off
       OLLAMA_URL: http://ollama:11434        # emotion annotation pass (optional)
       OLLAMA_MODEL: qwen2.5:7b-instruct
     restart: unless-stopped

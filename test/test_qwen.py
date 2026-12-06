@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -413,8 +414,39 @@ class CloneBatchingTest(unittest.TestCase):
 
     def test_out_of_memory_splits_the_batch(self):
         m = self.make(fail_over=1)
-        self.assertEqual([len(a) for a in m.clone([('a' * k, 'p') for k in (1, 2, 3)], seed=None)], [1, 2, 3])
+        with mock.patch('builtins.print'):
+            self.assertEqual([len(a) for a in m.clone([('a' * k, 'p') for k in (1, 2, 3)], seed=None)], [1, 2, 3])
         self.assertTrue(all(len(b) == 1 for b in m.batches))
+
+    def test_later_batches_stay_smaller_after_out_of_memory(self):
+        m = self.make(fail_over=2)
+        attempts = []
+        real = m._clone
+        m._clone = lambda texts, prompts: attempts.append(len(texts)) or real(texts, prompts)
+        with mock.patch('builtins.print'):
+            out = m.clone([('x' * 5, 'p') for _ in range(9)], seed=None)
+        self.assertEqual(len(out), 9)
+        self.assertEqual(m.batch_size, 1)  # 3 failed, halves of 1 and 2 -> limit 1 from then on
+        self.assertEqual(attempts.count(3), 1)  # only the first batch was tried at full size
+
+
+class TuningTest(unittest.TestCase):
+    def test_batch_limits_and_compile(self):
+        props = lambda gb: type('P', (), {'total_memory': gb * 2**30})()
+        with mock.patch('torch.cuda.get_device_properties', return_value=props(12)):
+            self.assertEqual(tts_qwen.batch_limits('cuda:1'), (12, 1400))
+        with mock.patch('torch.cuda.get_device_properties', return_value=props(8)):
+            self.assertEqual(tts_qwen.batch_limits('cuda:0'), (6, 700))
+        self.assertEqual(tts_qwen.batch_limits('cpu'), (4, 500))
+        with mock.patch.dict('os.environ', {'VIBETOME_QWEN_BATCH': '8/900'}):
+            self.assertEqual(tts_qwen.batch_limits('cuda:0'), (8, 900))
+        self.assertTrue(tts_qwen.should_compile('cuda:1', 12))
+        self.assertFalse(tts_qwen.should_compile('cuda:0', 6))
+        self.assertFalse(tts_qwen.should_compile('cpu', 12))
+        with mock.patch.dict('os.environ', {'VIBETOME_QWEN_COMPILE': 'off'}):
+            self.assertFalse(tts_qwen.should_compile('cuda:1', 12))
+        with mock.patch.dict('os.environ', {'VIBETOME_QWEN_COMPILE': 'on'}):
+            self.assertTrue(tts_qwen.should_compile('cuda:0', 6))
 
 
 class CastApiTest(unittest.TestCase):
@@ -499,8 +531,202 @@ class CastApiTest(unittest.TestCase):
         self.assertEqual(self.store.cast(self.jid, 'preview', name='Roquat', emotion='angry'), p1)  # ...existing ones play
 
 
+class MultiGpuTest(unittest.TestCase):
+    """core.synthesize_qwen_chapters: chapters cloned on several devices at once."""
+
+    def chapters(self, n=5):
+        from vibetome import core
+        tmp = Path(tempfile.mkdtemp())
+        emap = emotion.EmotionMap.load(None)
+        _, paras, anns = fixture_chapter()
+        cast = tts_qwen.Cast(MARA)
+        bank = tts_qwen.VoiceBank(tmp / 'v', cast, tts_qwen.qwen_settings(emap))
+        out = []
+        for i in range(1, n + 1):
+            c = type('Ch', (), {})()
+            c.chapter_index, c.emo_paragraphs, c.ra_blocks = i, paras, None
+            c.qwen_units = tts_qwen.plan_chapter(emap, cast, paras[:i + 1], anns[:i + 1])
+            c.qwen_wav, c.qwen_fingerprint = tmp / f'ch{i}.qwen.wav', f'fp{i}'
+            out.append((i, c))
+        bank.ensure(lambda: FakeQwen(), set().union(*(tts_qwen.references_needed(c.qwen_units) for _, c in out)),
+                    log=lambda *_: None)
+        stats = type('S', (), {'processed_chars': 0, 'total_chars': 10**6, 'chars_per_sec': 13, 'progress': 0, 'eta': ''})()
+        return core, out, bank, stats
+
+    def run_with(self, models, n=5, events=None):
+        core, chs, bank, stats = self.chapters(n)
+
+        def shared(dev, kind, lang):
+            m = models[dev]
+            if isinstance(m, Exception):
+                raise m
+            return m
+        with mock.patch.object(tts_qwen, 'shared_model', side_effect=shared), \
+                mock.patch('builtins.print'):
+            core.synthesize_qwen_chapters(chs, list(models), bank, 'English', False, stats,
+                                          (lambda n, **kw: events.append((n, kw))) if events is not None else None)
+        return chs
+
+    def test_two_devices_share_the_chapters(self):
+        a, b, events = FakeQwen(), FakeQwen(), []
+        chs = self.run_with({'cuda:0': a, 'cuda:1': b}, events=events)
+        self.assertTrue(all(c.qwen_wav.exists() and c.qwen_done for _, c in chs))
+        self.assertEqual(len(a.clones) + len(b.clones), 5)
+        self.assertEqual(sorted(c.qwen_wav.with_suffix('.fingerprint').read_text() for _, c in chs),
+                         [f'fp{i}' for i in range(1, 6)])
+        started = [kw['chapter_index'] for n, kw in events if n == 'CORE_CHAPTER_STARTED']
+        self.assertEqual(started[0], 5)  # longest first
+        self.assertEqual(sorted(started), [1, 2, 3, 4, 5])
+
+    def test_a_device_that_cannot_load_sits_out(self):
+        a = FakeQwen()
+        chs = self.run_with({'cuda:0': RuntimeError('CUDA out of memory'), 'cuda:1': a})
+        self.assertEqual(len(a.clones), 5)
+        self.assertTrue(all(c.qwen_wav.exists() for _, c in chs))
+
+    def test_out_of_memory_hands_the_chapter_on(self):
+        class OOM(FakeQwen):
+            def clone(self, items, on_batch=None):
+                raise torch.OutOfMemoryError('simulated')
+        a = FakeQwen()
+        chs = self.run_with({'cuda:0': OOM(), 'cuda:1': a})
+        self.assertTrue(all(c.qwen_wav.exists() for _, c in chs))
+        self.assertEqual(len(a.clones), 5)
+
+    def test_errors_stop_everything(self):
+        class Boom(FakeQwen):
+            def clone(self, items, on_batch=None):
+                raise ValueError('cancelled')
+        with self.assertRaises(ValueError):
+            self.run_with({'cuda:0': Boom(), 'cuda:1': Boom()})
+        with self.assertRaises(RuntimeError):  # no device can load at all
+            self.run_with({'cuda:0': RuntimeError('x'), 'cuda:1': RuntimeError('y')})
+
+    def test_log_inheritance(self):
+        from vibetome.web.jobs import _ThreadTee
+        import io as _io
+        tee, log = _ThreadTee(_io.StringIO()), _io.StringIO()
+        tee.attach(log)
+        parent = threading.get_ident()
+
+        def child():
+            tee.inherit(parent)
+            tee.write('from the GPU thread\n')
+            tee.detach()
+        t = threading.Thread(target=child)
+        t.start()
+        t.join()
+        self.assertIn('from the GPU thread', log.getvalue())
+
+
+class ReleaseLLMTest(unittest.TestCase):
+    def test_unload_only_when_loaded(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from vibetome.llm_ollama import OllamaEngine
+        calls = []
+
+        class H(BaseHTTPRequestHandler):
+            loaded = True
+            log_message = lambda *a: None
+
+            def reply(self, obj):
+                body = json.dumps(obj).encode()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                calls.append(self.path)
+                self.reply({'models': [{'name': 'm:14b'}] if H.loaded else []})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                calls.append((self.path, body))
+                self.reply({})
+        server = ThreadingHTTPServer(('127.0.0.1', 0), H)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            eng = OllamaEngine(url=f'http://127.0.0.1:{server.server_address[1]}', model='m:14b')
+            self.assertTrue(eng.unload())
+            self.assertEqual(calls[-1], ('/api/generate', {'model': 'm:14b', 'keep_alive': 0}))
+            H.loaded = False
+            calls.clear()
+            self.assertFalse(eng.unload())
+            self.assertEqual(calls, ['/api/ps'])  # no request that would load it
+        finally:
+            server.shutdown()
+        self.assertFalse(OllamaEngine(url='http://127.0.0.1:9', model='x').unload())  # unreachable: no error
+
+
+class AllGpusSchedulingTest(unittest.TestCase):
+    def test_all_gpus_book_and_single_gpu_books_never_share_a_card(self):
+        from vibetome.web import jobs as jobsmod
+        tmp = Path(tempfile.mkdtemp())
+        store = jobsmod.JobStore(tmp / 'data', ['cuda:0', 'cuda:1', 'cpu'], 'cuda:0')
+        self.assertIn('gpus', store.devices)
+        self.assertEqual(store.reserved('gpus'), ['cuda:0', 'cuda:1'])
+        self.assertNotIn('gpus', jobsmod.JobStore(tmp / 'd2', ['cuda:0', 'cpu'], 'cuda:0').devices)
+        src = build(FIXTURES / 'emotion_story', tmp / 's.epub').read_bytes()
+        running, overlaps, lock = {}, [], threading.Lock()
+
+        def fake_run(job):
+            with lock:
+                for d in store.reserved(job['device']):
+                    if d in running:
+                        overlaps.append((d, running[d], job['id']))
+                    running[d] = job['id']
+            time.sleep(0.15)
+            with lock:
+                for d in store.reserved(job['device']):
+                    running.pop(d, None)
+                job['state'] = 'done'
+        store._run = fake_run
+        store.start_workers = lambda: None
+        for dev in ('gpus', 'cuda:0', 'cuda:1', 'gpus'):
+            job = store.create_from_upload('story.epub', src)
+            store.start(job['id'], 'af_heart', 1.0, [c['index'] for c in job['chapters']][:1], device=dev)
+        threads = [threading.Thread(target=store._worker_loop, args=(d,), daemon=True) for d in store.queues]
+        for t in threads:
+            t.start()
+        deadline = time.time() + 10
+        while time.time() < deadline and any(j['state'] != 'done' for j in store.jobs.values()):
+            time.sleep(0.05)
+        self.assertTrue(all(j['state'] == 'done' for j in store.jobs.values()))
+        self.assertEqual(overlaps, [])
+
+
 class CoreQwenTest(unittest.TestCase):
     """core.main(engine='qwen') end to end on the fixture book, with the models faked."""
+
+    def test_prepare_only_annotates_casts_and_designs_voices(self):
+        from vibetome import core
+        tmp = Path(tempfile.mkdtemp())
+        book = build(FIXTURES / 'emotion_story', tmp / 'story.epub')
+        out = tmp / 'out'
+        fake, kinds, events = FakeQwen(), [], []
+
+        def shared(device, kind, language):
+            kinds.append(kind)
+            return fake
+        with mock.patch.object(tts_qwen, 'shared_model', side_effect=shared), mock.patch.object(tts_qwen, 'release'):
+            run = lambda: core.main(str(book), 'af_heart', False, 1.0, str(out), annotate_only=True, llm_engine=FakeEngine(),
+                                    engine='qwen', chapter_numbers=[2], post_event=lambda n, **kw: events.append((n, kw)))
+            run()
+            self.assertTrue((out / 'story.annotations.json').exists())
+            cast = tts_qwen.load_cast(out / 'story.cast.json')
+            self.assertIn('Mara', cast.characters)
+            clips = sorted((out / 'story.voices').glob('*/*.wav'))
+            self.assertEqual([c.name for c in clips], ['neutral.wav'] * (2 + len(cast.characters)))
+            self.assertEqual(len(fake.designs), len(clips))
+            self.assertEqual((kinds, fake.clones), (['design'], []))  # no cloning, no audio
+            self.assertFalse(list(out.glob('*.wav')) or (out / 'story.m4b').exists())
+            steps = [kw.get('step') for n, kw in events if n == 'CORE_BUILDING']
+            self.assertEqual(steps[0], 'cast')
+            self.assertIn(('CORE_BUILDING', {'step': 'voices', 'done': len(clips), 'total': len(clips)}), events)
+            kinds.clear()
+            run()  # everything is ready: nothing is designed again, no model loads
+            self.assertEqual((kinds, len(fake.designs)), ([], len(clips)))
 
     def test_end_to_end_with_readalong_and_cast(self):
         from vibetome import core

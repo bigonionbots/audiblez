@@ -44,6 +44,19 @@ class OllamaEngine:
         self.keep_alive = keep_alive
         self.num_ctx = num_ctx
 
+    def unload(self):
+        """Free the model's GPU memory now instead of after keep_alive, so the GPU can be used for
+        voices. Only asks when the model is loaded: an unload request for a model that isn't
+        loaded would load it first. Returns True if it was unloaded."""
+        try:
+            loaded = self._request('/api/ps', timeout=10).get('models') or []
+            if not any(m.get('name') == self.model or m.get('model') == self.model for m in loaded):
+                return False
+            self._request('/api/generate', {'model': self.model, 'keep_alive': 0}, timeout=60)
+            return True
+        except Exception:
+            return False  # never fail a run over this
+
     def describe(self):
         return {'name': self.name, 'url': self.url, 'model': self.model, 'temperature': self.temperature}
 

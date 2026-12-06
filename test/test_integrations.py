@@ -289,6 +289,26 @@ class SettingsTest(unittest.TestCase):
         self.assertNotIn('evil', cfg.load(d))
 
 
+class RoutesTest(unittest.TestCase):
+    """Every API route the browser calls exists (a large edit once dropped one)."""
+
+    def test_routes(self):
+        from vibetome.web.app import app
+        have = {(m, r.path) for r in app.routes for m in getattr(r, 'methods', None) or ()}
+        for method, path in [
+                ('GET', '/api/info'), ('GET', '/api/jobs'), ('POST', '/api/jobs'), ('GET', '/api/jobs/{job_id}'),
+                ('POST', '/api/jobs/{job_id}/start'), ('POST', '/api/jobs/{job_id}/cancel'), ('POST', '/api/preview'),
+                ('POST', '/api/jobs/{job_id}/free-space'), ('GET', '/api/jobs/{job_id}/cast'),
+                ('PUT', '/api/jobs/{job_id}/cast'), ('POST', '/api/jobs/{job_id}/cast/suggest'),
+                ('POST', '/api/jobs/{job_id}/cast/describe'), ('POST', '/api/jobs/{job_id}/cast/preview'),
+                ('GET', '/api/jobs/{job_id}/chapters/{chapter_index}/text'),
+                ('GET', '/api/jobs/{job_id}/chapters/{chapter_index}/annotations'),
+                ('GET', '/api/settings'), ('PUT', '/api/settings'), ('POST', '/api/integrations/abs/test'),
+                ('POST', '/api/jobs/{job_id}/abs'), ('GET', '/api/opds/feed'), ('GET', '/api/opds/search'),
+                ('GET', '/api/opds/image'), ('POST', '/api/opds/import')]:
+            self.assertIn((method, path), have)
+
+
 class ReadalongBitrateTest(unittest.TestCase):
     def test_bitrate_is_validated(self):
         from vibetome import readalong as ra

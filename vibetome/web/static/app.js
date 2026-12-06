@@ -42,13 +42,15 @@ function fmtBytes(b) {
 }
 const gpus = () => (info ? info.devices.filter(d => d.kind === 'cuda') : []);
 const deviceById = id => info && info.devices.find(d => d.id === id);
-const isGpuDevice = id => (deviceById(id) || {}).kind === 'cuda';
+const isGpuDevice = id => ['cuda', 'multi'].includes((deviceById(id) || {}).kind);
+const gpuCount = id => (deviceById(id) || {}).kind === 'multi' ? info.devices.filter(d => d.kind === 'cuda').length : 1;
 function deviceLabel(d) {
   if (d.kind === 'cpu') return 'CPU (slow)';
+  if (d.kind === 'multi') return `${d.name} together (Qwen3-TTS only)`;
   return `GPU ${d.id.split(':')[1]} · ${d.name}${d.memory_gb ? ` (${d.memory_gb} GB)` : ''}`;
 }
 // Rough throughput figures from the README: ~600 chars/s on a T4 GPU, ~60 chars/s on CPU.
-const guessRate = (id, engine) => engine === 'qwen' ? (isGpuDevice(id) ? 13 : 1) : (isGpuDevice(id) ? 600 : 60);
+const guessRate = (id, engine) => engine === 'qwen' ? (isGpuDevice(id) ? 13 * gpuCount(id) : 1) : (isGpuDevice(id) ? 600 : 60);
 const qwenInfo = () => (info && info.engines && info.engines.qwen) || { available: false, presets: [] };
 
 // ---------- sidebar ----------
@@ -280,6 +282,7 @@ function updateDeviceHint() {
   if (!d) { hint.textContent = ''; return; }
   if (d.busy_with) hint.textContent = `Busy with "${d.busy_with}". This book will wait in that device's queue.`;
   else if (d.kind === 'cpu') hint.textContent = 'Roughly 10× slower than a GPU.';
+  else if (d.kind === 'multi') hint.textContent = 'Qwen3-TTS chapters are cloned on every GPU at once, each card taking the next chapter when it is free; the book waits until all GPUs are free. Kokoro books use one GPU.';
   else hint.textContent = gpus().length > 1 ? 'Books on different GPUs are generated at the same time.' : 'Idle.';
 }
 
@@ -356,10 +359,15 @@ function updateView() {
     $('[data-stat=eta]', root).textContent = j.state === 'running' ? `ETA ${j.eta ? fmtDuration(j.eta) : 'measuring…'}` : '';
     if (j.state === 'running' && j.building) {
       const b = j.building;
-      const pct = b.step === 'epub' && b.total ? Math.floor(100 * b.done / b.total) : 100;
-      $('.status-title', root).innerHTML = `<span class="spinner"></span> ${b.step === 'epub' ? 'Building the read-along EPUB' : 'Building the audiobook'}`;
+      const counted = ['epub', 'voices'].includes(b.step) && b.total;
+      const pct = counted ? Math.floor(100 * b.done / b.total) : b.step === 'cast' ? 0 : 100;
+      const title = { epub: 'Building the read-along EPUB', m4b: 'Building the audiobook',
+        cast: 'Casting the characters (the LLM reads the book’s descriptions of them)',
+        voices: 'Designing the voices' }[b.step] || 'Working';
+      $('.status-title', root).innerHTML = `<span class="spinner"></span> ${title}`;
       $('.bar .fill', status).style.width = `${pct}%`;
-      $('[data-stat=progress]', root).textContent = b.step === 'epub' && b.total ? `${b.done} / ${b.total} chapters` : 'audio done';
+      $('[data-stat=progress]', root).textContent = counted ? `${b.done} / ${b.total} ${b.step === 'voices' ? 'voices' : 'chapters'}`
+        : b.step === 'm4b' ? 'audio done' : '';
       $('[data-stat=chars]', root).textContent = '';
       $('[data-stat=rate]', root).textContent = '';
       $('[data-stat=eta]', root).textContent = b.step === 'm4b' ? 'joining chapters and adding the cover…' : '';
@@ -389,11 +397,13 @@ function updateView() {
   const audioReady = j.state === 'done' && !!j.output_size;
   $('[data-act=download]', root).hidden = !audioReady;
   $('.player', root).hidden = !audioReady;
-  $('.result-title', root).textContent = audioReady ? 'Your audiobook is ready' : 'Annotations ready';
+  const prepared = j.engine === 'qwen';
+  $('.result-title', root).textContent = audioReady ? 'Your audiobook is ready' : prepared ? 'Annotations, cast and voices ready' : 'Annotations ready';
   if (j.state === 'done' && !audioReady) {
     const took = j.finished_at && j.started_at ? ` · took ${fmtDuration(j.finished_at - j.started_at)}` : '';
     $('.result-info', root).textContent = `${fmtBytes(j.annotations_size)} annotation file · ${j.ollama_model || info.ollama.model}${took}. ` +
-      'Edit it if you like, then untick "Annotate only" and start again to generate the audio.';
+      (prepared ? 'Review the characters and their voices in the Voices panel (▶ plays each one), then untick "Prepare only" and start again to generate the audio.'
+        : 'Edit it if you like, then untick "Annotate only" and start again to generate the audio.');
   }
   if (audioReady) {
     const player = $('.player', root);
@@ -951,7 +961,7 @@ function updateSummary() {
   const audio = chars / 15 / (qwen ? 1 : edit.speed || 1);
   $('.selection-summary', view).textContent = chosen.length
     ? `${chosen.length} of ${current.chapters.length} sections · ${fmtInt(chars)} chars · ≈${fmtDuration(audio)} of audio · roughly ${fmtDuration(secs)} to generate on ${isGpuDevice(edit.device) ? 'GPU' : 'CPU'}` +
-      (edit.annotate && edit.annotateOnly ? ' · annotation only, no audio'
+      (edit.annotate && edit.annotateOnly ? (qwen ? ' · prepare only: annotate, cast and design the voices, no audio' : ' · annotation only, no audio')
         : (qwen ? ' · Qwen3-TTS' : '') + (edit.annotate ? ' · + emotion annotation pass first' : '') + (edit.readalong !== 'off' ? ' · + read-along EPUB' : ''))
     : 'Select at least one section.';
   $('[data-act=start]', view).disabled = chosen.length === 0;
@@ -1181,6 +1191,9 @@ function applyEngine() {
   if (!view) return;
   const qwen = edit.engine === 'qwen';
   view.querySelectorAll('[data-kokoro]').forEach(el => { el.hidden = qwen; });
+  $('.annotate-only-text', view).textContent = qwen
+    ? 'Prepare only: annotate, cast the characters and design their voices, no audio'
+    : 'Annotate only: write the annotation file, no audio';
   $('[data-part=cast]', view).hidden = !qwen;
   const q = qwenInfo();
   $('.engine-hint', view).textContent = !q.available ? 'Qwen3-TTS is not installed in this image.'

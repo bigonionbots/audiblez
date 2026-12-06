@@ -41,7 +41,7 @@ BASE_MODEL = 'Qwen/Qwen3-TTS-12Hz-1.7B-Base'
 DESIGN_MODEL = 'Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign'
 SAMPLE_RATE = 24000
 MAX_UNIT_CHARS = 400        # longer spans are split at sentence boundaries
-CHARS_PER_SEC = 13          # rough generation speed on a mid-range GPU, for the ETA
+CHARS_PER_SEC = 15          # rough cloning speed on one mid-range GPU, for the ETA (measured 15-26)
 NARRATOR, OTHER = '@narrator', '@other'
 DEFAULT_ACCENT = 'standard American English accent'
 DEFAULT_VOICES = {
@@ -587,11 +587,44 @@ def _local_path(model_id):
         return model_id
 
 
+def batch_limits(device):
+    """(lines, characters) per cloning batch for a device. Measured on an RTX 3060 (12 GB) and 3070
+    (8 GB) with chapter-length lines: 12/1400 peaks at ~9.5 GB and is 1.8x faster than 6/700 on the
+    3060; 6/700 peaks at ~6.4 GB and is the 3070's best. VIBETOME_QWEN_BATCH="12/1400" overrides."""
+    env = os.environ.get('VIBETOME_QWEN_BATCH')
+    if env:
+        lines, chars = env.split('/')
+        return int(lines), int(chars)
+    if not str(device).startswith('cuda'):
+        return 4, 500
+    try:
+        import torch
+        total = torch.cuda.get_device_properties(torch.device(device)).total_memory / 2**30
+    except Exception:
+        return 6, 700
+    return (12, 1400) if total >= 11 else (6, 700)
+
+
+def should_compile(device, batch_size):
+    """torch.compile the audio decoder? It made cloning 1.5x faster at 12-line batches on an RTX 3060
+    and gained nothing at 6-line batches, after a ~75 s warm-up per process. VIBETOME_QWEN_COMPILE=
+    on/off overrides 'auto' (compile for batches of 12 or more)."""
+    mode = (os.environ.get('VIBETOME_QWEN_COMPILE') or 'auto').lower()
+    if mode in ('0', 'off', 'false', 'no'):
+        return False
+    if mode in ('1', 'on', 'true', 'yes'):
+        return str(device).startswith('cuda')
+    return str(device).startswith('cuda') and batch_size >= 12
+
+
+_load_lock = threading.Lock()
+
+
 class QwenModel:
     """A loaded Qwen3-TTS model (kind 'base' for cloning, 'design' for VoiceDesign)."""
 
-    def __init__(self, device=None, kind='base', model_id=None, language='English', batch_size=6,
-                 max_batch_chars=700):
+    def __init__(self, device=None, kind='base', model_id=None, language='English', batch_size=None,
+                 max_batch_chars=None):
         import torch
         from qwen_tts import Qwen3TTSModel
         self.torch, self.kind = torch, kind
@@ -600,15 +633,36 @@ class QwenModel:
         if self.device == 'cuda':
             self.device = 'cuda:0'
         dtype = torch.bfloat16 if self.device.startswith('cuda') else torch.float32
-        self.model = Qwen3TTSModel.from_pretrained(_local_path(self.model_id), device_map=self.device, dtype=dtype)
+        # One load at a time: transformers patches global state while it builds a model (weights start
+        # on the "meta" device), so two GPUs loading at once fail with "Cannot copy out of meta tensor".
+        with _load_lock, (torch.cuda.device(torch.device(self.device)) if self.device.startswith('cuda')
+                          else __import__('contextlib').nullcontext()):
+            self.model = Qwen3TTSModel.from_pretrained(_local_path(self.model_id), device_map=self.device, dtype=dtype)
         self.language = language
-        self.batch_size, self.max_batch_chars = batch_size, max_batch_chars
+        auto_lines, auto_chars = batch_limits(self.device)
+        self.batch_size, self.max_batch_chars = batch_size or auto_lines, max_batch_chars or auto_chars
+        self.compiled = False
+        if kind == 'base' and should_compile(self.device, self.batch_size):
+            try:
+                tok = self.model.model.speech_tokenizer
+                tok.model = torch.compile(tok.model, mode='max-autotune', dynamic=True)
+                self.compiled = True  # the first batches pay the compile time
+            except Exception as e:
+                print(f'Could not compile the audio decoder ({e}); continuing without')
         self.sample_rate = SAMPLE_RATE
         self.lock = threading.Lock()  # generation is not thread-safe (jobs and previews share a model)
 
+    def _on_device(self):
+        """Make this model's GPU current for the calling thread. The current CUDA device is per thread
+        and starts as cuda:0, so a thread driving cuda:1 without this launches work in the wrong
+        context ("illegal memory access")."""
+        import contextlib
+        return self.torch.cuda.device(self.torch.device(self.device)) if self.device.startswith('cuda') \
+            else contextlib.nullcontext()
+
     def design(self, text, instruct, seed):
         """One VoiceDesign clip, seeded so a description + seed always gives the same voice."""
-        with self.lock:
+        with self.lock, self._on_device():
             self.torch.manual_seed(seed)
             if self.device.startswith('cuda'):
                 self.torch.cuda.manual_seed_all(seed)
@@ -617,7 +671,7 @@ class QwenModel:
             return np.asarray(wavs[0], dtype=np.float32).reshape(-1)
 
     def clone_prompt(self, audio, sr, text):
-        with self.lock:
+        with self.lock, self._on_device():
             return self.model.create_voice_clone_prompt(ref_audio=(audio, sr), ref_text=text)[0]
 
     def _clone(self, texts, prompts):
@@ -630,30 +684,35 @@ class QwenModel:
         try:
             return self._clone([items[k][0] for k in batch], [items[k][1] for k in batch])  # lists, not tuples
         except self.torch.OutOfMemoryError:
-            self.torch.cuda.empty_cache()
             if len(batch) == 1:
                 raise
-            h = len(batch) // 2
-            return self._run(batch[:h], items) + self._run(batch[h:], items)
+        # Retry outside the except block: until it is left, the traceback keeps the failed attempt's
+        # GPU tensors alive and the halves run out of memory too. Later batches stay smaller.
+        _free_memory()
+        h = len(batch) // 2
+        self.batch_size = max(1, min(self.batch_size, h))
+        self.max_batch_chars = max(200, min(self.max_batch_chars, sum(len(items[k][0]) for k in batch[:h])))
+        print(f'Out of GPU memory with {len(batch)} lines; using batches of at most {self.batch_size}')
+        return self._run(batch[:h], items) + self._run(batch[h:], items)
 
     def clone(self, items, on_batch=None, seed=1234):
         """items: [(text, clone prompt)]. Returns float32 arrays in the same order. Lines are sorted
         by length so a batch pads little; a batch that runs out of GPU memory is split in half."""
         order = sorted(range(len(items)), key=lambda k: len(items[k][0]))
-        batches, cur = [], []
-        for k in order:
-            if cur and (len(cur) >= self.batch_size or
-                        sum(len(items[j][0]) for j in cur) + len(items[k][0]) > self.max_batch_chars):
-                batches.append(cur)
-                cur = []
-            cur.append(k)
-        if cur:
-            batches.append(cur)
         out = [None] * len(items)
-        with self.lock:
+        with self.lock, self._on_device():
             if seed is not None:
                 self.torch.manual_seed(seed)
-            for batch in batches:
+            pos = 0
+            while pos < len(order):
+                # Form each batch from the current limits: they shrink after an out-of-memory split.
+                batch, chars = [order[pos]], len(items[order[pos]][0])
+                pos += 1
+                while pos < len(order) and len(batch) < self.batch_size and \
+                        chars + len(items[order[pos]][0]) <= self.max_batch_chars:
+                    chars += len(items[order[pos]][0])
+                    batch.append(order[pos])
+                    pos += 1
                 for k, audio in zip(batch, self._run(batch, items)):
                     out[k] = audio
                 if self.device.startswith('cuda'):
@@ -771,15 +830,18 @@ class VoiceBank:
              'model': design_model_id()}, ensure_ascii=False, indent=1), encoding='utf-8')
         return path
 
-    def ensure(self, designer_factory, needed, log=print):
-        """Create the missing clips. designer_factory() loads VoiceDesign only if something is missing."""
+    def ensure(self, designer_factory, needed, log=print, on_progress=None):
+        """Create the missing clips. designer_factory() loads VoiceDesign only if something is missing.
+        on_progress(done, total) is called after each clip."""
         todo = self.missing(needed)
         if not todo:
             return 0
         designer = designer_factory()
         t = time.time()
-        for role, emotion in todo:
+        for n, (role, emotion) in enumerate(todo, start=1):
             self.make(designer, role, emotion)
+            if on_progress:
+                on_progress(n, len(todo))
         log(f'Designed {len(todo)} reference clip(s) in {time.time() - t:.0f}s')
         return len(todo)
 

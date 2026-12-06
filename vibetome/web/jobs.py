@@ -26,6 +26,7 @@ import traceback
 from pathlib import Path
 
 ACTIVE_STATES = ('queued', 'running')
+ALL_GPUS = 'gpus'
 # Per-chapter intermediates in out/. Kept, they let a re-run regenerate only changed chapters.
 CHAPTER_CACHE_GLOBS = ('*.wav', '*.timing.json', '*.fingerprint')
 JOB_ID_RE = re.compile(r'^[0-9a-f]{12}$')
@@ -50,6 +51,12 @@ class _ThreadTee:
     def detach(self):
         self.files.pop(threading.get_ident(), None)
 
+    def inherit(self, parent_ident):
+        """Route this thread's output to the same log as `parent_ident` (core's per-GPU threads)."""
+        f = self.files.get(parent_ident)
+        if f is not None:
+            self.files[threading.get_ident()] = f
+
     def write(self, s):
         self.original.write(s)
         f = self.files.get(threading.get_ident())
@@ -72,6 +79,15 @@ class _ThreadTee:
 
 
 _tee = None
+
+
+def freest_gpu(devices):
+    """The device with the most free memory right now (for the one-device parts of an all-GPU book)."""
+    try:
+        import torch
+        return max(devices, key=lambda d: torch.cuda.mem_get_info(torch.device(d))[0])
+    except Exception:
+        return devices[0]
 
 
 def book_series(epub_path):
@@ -110,10 +126,21 @@ class JobStore:
         self.jobs = {}
         self.cancel_flags = set()
         self.devices = list(devices)
+        self.gpus = [d for d in self.devices if d.startswith('cuda')]
+        # 'gpus' is a pseudo-device: a Qwen book on it clones chapters on every GPU at once.
+        if len(self.gpus) > 1:
+            self.devices.append(ALL_GPUS)
         self.default_device = default_device
         self.queues = {d: queue.Queue() for d in self.devices}
         self.running = {d: None for d in self.devices}  # device -> job id
+        # A worker holds its device's lock while running a book; an all-GPU book holds every GPU's,
+        # so single-GPU books wait for it (and it for them) instead of sharing a card.
+        self.device_locks = {d: threading.Lock() for d in self.devices if d != ALL_GPUS}
         self._load()
+
+    def reserved(self, device):
+        """The real devices a book on `device` occupies."""
+        return list(self.gpus) if device == ALL_GPUS else [device]
 
     def _enqueue(self, job):
         if job.get('device') not in self.queues:
@@ -424,7 +451,10 @@ class JobStore:
             def designer():
                 if active:
                     raise ValueError('This voice has no clip yet; preview it once the run is over')
-                return tts_qwen.shared_model(kw.get('device') or self.default_device, 'design')
+                device = kw.get('device') or self.default_device
+                if device == ALL_GPUS:
+                    device = freest_gpu(self.gpus)
+                return tts_qwen.shared_model(device, 'design')
             return cast_edits.preview_clip(job_dir, kw['name'], kw.get('emotion'), designer, emap)
         raise ValueError(f'Unknown action {action}')
 
@@ -526,7 +556,17 @@ class JobStore:
         q = self.queues[device]
         while True:
             job_id = q.get()
+            held = []
             try:
+                with self.lock:
+                    job = self.jobs.get(job_id)
+                    if job is None or job['state'] != 'queued' or job.get('device') != device:
+                        continue
+                # Wait for the device(s) to be free (in a fixed order, so all-GPU and single-GPU books
+                # never deadlock), then check again: the book may have been cancelled meanwhile.
+                for d in self.reserved(device):
+                    self.device_locks[d].acquire()
+                    held.append(d)
                 with self.lock:
                     job = self.jobs.get(job_id)
                     # Skip if deleted, cancelled while waiting, or re-started on another device.
@@ -535,15 +575,19 @@ class JobStore:
                     job['state'] = 'running'
                     job['started_at'] = time.time()
                     job['message'] = 'Loading model…'
-                    self.running[device] = job_id
+                    for d in [device] + held:
+                        self.running[d] = job_id
                     self.save(job)
                 self._run(job)
             except Exception:
                 traceback.print_exc()
             finally:
                 with self.lock:
-                    if self.running.get(device) == job_id:
-                        self.running[device] = None
+                    for d in [device] + held:
+                        if self.running.get(d) == job_id:
+                            self.running[d] = None
+                for d in reversed(held):
+                    self.device_locks[d].release()
 
     def _run(self, job):
         import vibetome.core as core
@@ -618,8 +662,12 @@ class JobStore:
                 print(f"Emotion annotation: model={job.get('ollama_model') or '(default)'} "
                       f"url={job.get('ollama_url') or '(default)'} only={job.get('annotate_only')}")
             sidecar = out_dir / 'book.annotations.json'
+            device, devices = job['device'], None
+            if device == ALL_GPUS:  # clone on every GPU; anything single-device uses the freest one
+                devices = list(self.gpus)
+                device = freest_gpu(devices)
             core.main(str(run_epub), job['voice'], False, job['speed'], output_folder=str(out_dir),
-                      selected_chapters=selected, post_event=post_event, device=job['device'],
+                      selected_chapters=selected, post_event=post_event, device=device, devices=devices,
                       readalong=job.get('readalong'), annotate=job.get('annotate', False),
                       annotate_only=job.get('annotate_only', False), ollama_url=job.get('ollama_url'),
                       ollama_model=job.get('ollama_model'), emotion_map=self.emotion_map, annotations_path=sidecar,

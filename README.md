@@ -46,7 +46,12 @@ The web UI has no authentication. Don't expose it to the internet without a reve
 | `OLLAMA_URL` / `OLLAMA_MODEL` | `http://ollama:11434` / `qwen2.5:7b-instruct` | the LLM for emotion annotation and casting |
 
 With several GPUs, each book has a **Device** setting. Books on different GPUs run in parallel; books on the same
-GPU queue. Qwen3-TTS needs about 5 GB of GPU memory (its two models are loaded one after the other) plus 1.2 GB for the
+GPU queue. **All GPUs** makes a Qwen3-TTS book clone on every GPU at once, each card taking the next chapter when
+it is free (longest first); it waits until all GPUs are free, and single-GPU books wait for it. On an RTX 3060 +
+3070 that is about 2x faster than the 3060 alone. Each card uses batches sized to its memory, and 12 GB+ cards
+also compile Qwen's audio decoder (`torch.compile`, a ~75 s warm-up cached in `data/cache/inductor`).
+`VIBETOME_QWEN_BATCH` ("12/1400" lines/characters) and `VIBETOME_QWEN_COMPILE` (auto/on/off) override this. After
+annotation and casting, the Ollama model is unloaded so its GPU memory is free for the voices. Qwen3-TTS needs about 5 GB of GPU memory (its two models are loaded one after the other) plus 1.2 GB for the
 word aligner, which moves to the CPU when the GPU is short. Build without Qwen (about 10 GB smaller): `--build-arg QWEN=0`. CPU-only image:
 `docker build --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cpu -t vibetome .` and drop the `deploy:` blocks.
 
@@ -75,6 +80,10 @@ In the web UI the **Voices** panel holds the book's cast:
   *undecided* (the next run decides);
 - ▶ plays the reference clip a run will clone from (pick the emotion to preview), and 🎲 tries a new take on the
   same description.
+
+To review everything before any audio is made, tick **Prepare only** (shown for Qwen3-TTS books instead of
+"Annotate only") and Start: it annotates, casts the characters and designs each voice's neutral reference clip,
+then stops, so every ▶ in the Voices panel plays at once. Untick it and Start again for the audio.
 
 A run casts undecided speakers automatically, in two LLM steps: first it merges names of the same character and
 sends non-characters to the other-characters voice; then it describes each new character's voice (up to 40, by

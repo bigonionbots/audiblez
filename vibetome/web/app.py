@@ -87,6 +87,10 @@ async def lifespan(_app):
         print(f'vibetome-web: wrote editable emotion map to {EMOTION_MAP}')
     store = JobStore(DATA_DIR, [d['id'] for d in devices], default_device, keep_wavs=KEEP_WAVS,
                      emotion_map=EMOTION_MAP)
+    if 'gpus' in store.devices:  # a Qwen book can clone on every GPU at once
+        gpus = [d for d in devices if d['kind'] == 'cuda']
+        devices.insert(len(gpus), {'id': 'gpus', 'kind': 'multi', 'name': f'All {len(gpus)} GPUs',
+                                   'memory_gb': round(sum(d['memory_gb'] for d in gpus), 1)})
     store.start_workers()
     yield
 
@@ -414,6 +418,34 @@ class PreviewRequest(BaseModel):
 
 _pipelines = {}
 _preview_lock = threading.Lock()
+
+
+@app.post('/api/preview')
+def preview(req: PreviewRequest):
+    """Synthesize a short sample. Runs in FastAPI's threadpool, alongside the job workers."""
+    if req.voice not in ALL_VOICES:
+        raise HTTPException(400, f'Unknown voice {req.voice}')
+    device = req.device or default_device
+    if device not in {d['id'] for d in devices}:
+        raise HTTPException(400, f'Unknown device {device}')
+    if device == 'gpus':  # a preview runs on one card
+        from vibetome.web.jobs import freest_gpu
+        device = freest_gpu(store.gpus)
+    import numpy as np
+    import soundfile
+    from kokoro import KPipeline
+    import vibetome.core as core
+    with _preview_lock:
+        key = (req.voice[0], device)
+        if key not in _pipelines:
+            _pipelines[key] = KPipeline(lang_code=key[0], repo_id='hexgrad/Kokoro-82M', device=device)
+        segments = core.gen_audio_segments(_pipelines[key], req.text, req.voice, req.speed)
+    if not segments:
+        raise HTTPException(400, 'Nothing to say')
+    buf = io.BytesIO()
+    soundfile.write(buf, np.concatenate(segments), core.sample_rate, format='WAV')
+    return Response(buf.getvalue(), media_type='audio/wav')
+
 
 
 # ---------- Qwen3-TTS cast ----------
