@@ -172,7 +172,7 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
             chapter_wav_path = chapter_wav_path.with_name(chapter_wav_path.stem + '.emo.wav')
             fingerprint_path = chapter_wav_path.with_suffix('.fingerprint')
             chapter_ann = ann.chapter_spans(store, chapter.chapter_index + 1, chapter.emo_paragraphs)
-            fingerprint = emotion.chapter_fingerprint(emap, chapter_ann, voice, speed)
+            fingerprint = emotion.chapter_fingerprint(emap, chapter_ann, voice, speed, chapter.emo_paragraphs)
             if chapter_wav_path.exists() and not (fingerprint_path.exists()
                                                   and fingerprint_path.read_text() == fingerprint):
                 print(f'Annotations or emotion map changed for chapter {i}, regenerating')

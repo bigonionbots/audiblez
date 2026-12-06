@@ -81,6 +81,8 @@ class EmotionMap:
                 if name.strip():
                     self.speakers[name.strip().lower()] = voice
         self.paragraph_pause_ms = float(data.get('paragraph_pause_ms', 450))
+        # Scales narration intensity, so the narrator can stay steadier than the dialogue.
+        self.narration_intensity = min(1.0, max(0.0, float(data.get('narration_intensity', 1.0))))
         self.scene_break_ms = float(data.get('scene_break_ms', 1600))
         self.emotions = {}
         for name, cfg in (data.get('emotions') or {}).items():
@@ -126,6 +128,8 @@ class EmotionMap:
         neutral = self.emotions['neutral']
         style = self.emotions.get(span['emotion'], neutral)
         i = float(span.get('intensity', 0.0))
+        if span['type'] == 'narration':
+            i *= self.narration_intensity
         base = self.base_voice(span, default_voice)
         voices = base
         if style.voices and style.mix > 0 and i > 0:
@@ -295,7 +299,9 @@ def synthesize_chapter(pipeline, blender, emap, paragraphs, annotations, voice, 
     return audio
 
 
-def chapter_fingerprint(emap, annotations, voice, speed):
-    """Changes whenever anything that affects a chapter's annotated audio changes."""
-    payload = json.dumps([emap.fingerprint(), voice, speed, annotations], sort_keys=True, ensure_ascii=False)
+def chapter_fingerprint(emap, annotations, voice, speed, paragraphs=()):
+    """Changes whenever anything that affects a chapter's annotated audio changes, including
+    where the scene breaks are."""
+    breaks = [p.index for p in paragraphs if p.scene_break_before]
+    payload = json.dumps([emap.fingerprint(), voice, speed, annotations, breaks], sort_keys=True, ensure_ascii=False)
     return hashlib.sha1(payload.encode('utf-8')).hexdigest()

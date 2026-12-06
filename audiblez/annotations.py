@@ -269,6 +269,10 @@ def annotate_book(chapters, engine, store, post_event=None, log=print, progress=
                 spans = store.lookup(ci, p, log=say)
                 if spans is not None:
                     status_counts['cached'] += 1
+                    entry = store.entry(ci, p.index)
+                    if entry.get('scene_break_before') != p.scene_break_before:
+                        entry['scene_break_before'] = p.scene_break_before  # keep the sidecar informative
+                        store._dirty += 1
                 elif not _needs_llm(p):
                     spans = fallback_spans(p.spans)
                     store.put(ci, name, p, spans, 'skipped')

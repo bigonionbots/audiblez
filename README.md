@@ -168,7 +168,8 @@ speakers:                             # per-character voices; "|" separates name
   Captain Reyes: {am_onyx: 0.7, am_michael: 0.3}
 
 paragraph_pause_ms: 450               # silence between paragraphs
-scene_break_ms: 1600                  # at *** / blank-line scene breaks
+scene_break_ms: 1600                  # at scene breaks: ***, <hr/>, ornament images, blank lines
+narration_intensity: 0.5              # narrator half as emotional as the dialogue (default 1.0)
 
 emotions:
   neutral: {speed: 1.00, pause_ms: 0,   gain: 1.00}

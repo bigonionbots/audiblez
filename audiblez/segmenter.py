@@ -7,13 +7,19 @@ kept exactly as written. Only whitespace is collapsed and zero-width characters 
     split_spans(text) -> [Span]
 
 A Paragraph with scene_break_before=True follows a scene break: a line of symbols such as
-"***", "* * *" or "⁂", an <hr/>, an empty <p> (XHTML), or two or more blank lines (text).
+"***", "* * *" or "⁂", an <hr/>, an empty <p>, an image-only block such as an ornament
+(XHTML), or two or more blank lines (text).
 """
 import re
 from dataclasses import dataclass, field
 
 ZERO_WIDTH = dict.fromkeys(map(ord, '­​‌‍⁠﻿'))
 SCENE_BREAK_RE = re.compile(r'^[\s*#~•·⁂†‡§◆◇○●■□_=\-–—]+$')
+
+IMAGE_TAGS = {'img', 'svg', 'image'}
+# Closing quotes that can't also open a quote; one appearing before any opening quote ends a
+# speech carried over from the previous paragraph.
+UNAMBIGUOUS_CLOSERS = '”」』'
 
 # opening quote -> acceptable closing quotes
 DOUBLE_QUOTES = {
@@ -68,11 +74,16 @@ def split_spans(text):
     (‘…’) count as dialogue only when the paragraph has no double quotes, the ‘ starts a word,
     and the closing ’ is not followed by a letter, so apostrophes ("don’t") are ignored.
     An unclosed opening quote runs to the end of the paragraph (the multi-paragraph speech
-    convention). Narration pieces without any letters or digits (a lone "—" or ".") are
+    convention), and a paragraph that starts mid-speech (a closing ” before any opening quote)
+    is dialogue up to that ”. Narration pieces without any letters or digits (a lone "—" or ".") are
     merged into the neighbouring span so they are not spoken on their own."""
     pieces = []  # (type, start, end)
     use_single = not any(q in text for q in DOUBLE_QUOTES)
     i, n, last = 0, len(text), 0
+    first_close = min((text.find(c) for c in UNAMBIGUOUS_CLOSERS if c in text), default=-1)
+    if first_close >= 0 and not any(q in text[:first_close] for q in DOUBLE_QUOTES):
+        pieces.append(('dialogue', 0, first_close + 1))  # continuation of the previous paragraph's speech
+        i = last = first_close + 1
     while i < n:
         ch = text[i]
         close_at = None
@@ -196,4 +207,7 @@ def paragraphs_from_xhtml(xhtml_bytes):
         elif name == 'p' and not ra._has_spoken_text(el) and \
                 all(ra._localname(c) == 'br' for c in el if isinstance(c.tag, str)):
             items.append(None)  # blank-line marker, e.g. <p>&#160;</p>
+        elif name in ('p', 'div', 'figure') and not ra._has_spoken_text(el) and \
+                any(ra._localname(d) in IMAGE_TAGS for d in el.iter() if isinstance(d.tag, str)):
+            items.append(None)  # image-only block: a section-break ornament or an illustration
     return _finish(items)

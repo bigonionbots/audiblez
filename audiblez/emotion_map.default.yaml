@@ -15,7 +15,8 @@ dialogue_voice: null      # null = same as the narrator
 speakers: {}              # per-speaker overrides, e.g. {"Alice": bf_emma, "Miss Marker|Marker": {bf_alice: 0.6, bf_lily: 0.4}}
 
 paragraph_pause_ms: 450   # silence between paragraphs
-scene_break_ms: 1600      # silence at *** / blank-line scene breaks (replaces the paragraph pause)
+scene_break_ms: 1600      # silence at scene breaks: ***, <hr/>, ornament images, blank lines (replaces the paragraph pause)
+narration_intensity: 1.0  # scales narration's emotional effect (0.5 = narrator stays steadier than the dialogue)
 
 emotions:
   neutral: {speed: 1.00, pause_ms: 0,   gain: 1.00}

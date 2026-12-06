@@ -104,6 +104,33 @@ class SegmenterTest(unittest.TestCase):
         self.assertEqual([s.text for s in spans], ['“Stop!” —', '“Now!”'])
         self.assertEqual([s.type for s in seg.split_spans('“Hello.” She smiled.')], ['dialogue', 'narration'])
 
+    def test_image_only_blocks_are_scene_breaks(self):
+        doc = b"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>t</title></head><body>
+<h1>CHAPTER 1</h1>
+<div class="chapter-art"><img src="art1.jpg" alt=""/></div>
+<p>First paragraph.</p>
+<p>Second paragraph.</p>
+<div class="orn"><div><img src="ornament.jpg" alt=""/></div></div>
+<p class="noindent">After the ornament.</p>
+<p>Text with an <img src="inline.png" alt=""/> inline image is still text.</p>
+<div class="end"><img src="end.jpg" alt=""/></div>
+</body></html>"""
+        ps = seg.paragraphs_from_xhtml(doc)
+        self.assertEqual([p.text for p in ps], ['CHAPTER 1', 'First paragraph.', 'Second paragraph.',
+                                                'After the ornament.', 'Text with an inline image is still text.'])
+        self.assertEqual([p.scene_break_before for p in ps], [False, True, False, True, False])
+
+    def test_paragraph_starting_mid_speech(self):
+        spans = seg.split_spans('Tink, go wind up Tick-Tock! Gonna need his arms!” Nimmie said. “Hurry.”')
+        self.assertEqual([(s.type, s.text) for s in spans], [
+            ('dialogue', 'Tink, go wind up Tick-Tock! Gonna need his arms!”'),
+            ('narration', 'Nimmie said.'),
+            ('dialogue', '“Hurry.”')])
+        # an ordinary paragraph is unaffected
+        self.assertEqual([s.type for s in seg.split_spans('“Hi,” she said. “Bye.”')],
+                         ['dialogue', 'narration', 'dialogue'])
+
     def test_plain_text(self):
         text = 'First para\nstill first.\n\nSecond “hi!” she said.\n\n\nAfter a gap.\n\n* * *\n\nAfter stars.'
         ps = seg.paragraphs_from_text(text)
@@ -265,6 +292,22 @@ class EmotionMapTest(unittest.TestCase):
                          {'af_heart': 0.5, 'af_bella': 0.5})
         self.assertEqual(m.render(self.span(type='dialogue', speaker='The Doctor', **neutral), 'af_heart').voices,
                          {'am_adam': 1.0})  # alias
+
+    def test_narration_intensity_scales_only_narration(self):
+        m = self.emap({'narration_intensity': 0.5})
+        narr = m.render(self.span(type='narration', intensity=1.0, pause_after_ms=0), 'af_heart')
+        dial = m.render(self.span(type='dialogue', intensity=1.0, pause_after_ms=0), 'af_heart')
+        self.assertEqual((narr.speed, narr.pause_ms), (0.9, 250))  # like intensity 0.5
+        self.assertEqual((dial.speed, dial.pause_ms), (0.8, 450))  # full strength
+        self.assertAlmostEqual(narr.voices['am_adam'], 0.2)
+
+    def test_fingerprint_tracks_scene_breaks(self):
+        m = self.emap()
+        ps = chapter(1)
+        anns = [ann.fallback_spans(p.spans) for p in ps]
+        before = emotion.chapter_fingerprint(m, anns, 'af_heart', 1.0, ps)
+        ps[3].scene_break_before = True
+        self.assertNotEqual(before, emotion.chapter_fingerprint(m, anns, 'af_heart', 1.0, ps))
 
     def test_defaults_merge_and_validation(self):
         m = self.emap()
