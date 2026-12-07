@@ -483,7 +483,20 @@ function renderChapters() {
       name.append(tb);
     }
     const prev = document.createElement('div'); prev.className = 'ch-preview'; prev.textContent = c.preview;
-    td2.append(name, prev);
+    td2.append(name);
+    if (j.has_toc) {  // the m4b's chapters follow the table of contents (toc.py)
+      const toc = document.createElement('div'); toc.className = 'ch-toc';
+      if (c.toc && c.toc.length) {
+        toc.textContent = `📑 ${c.toc.join(' · ')}`;
+        toc.title = c.toc.length > 1 ? 'Audiobook chapters starting in this section (from the table of contents)'
+          : 'Audiobook chapter title (from the table of contents)';
+      } else {
+        toc.textContent = '↳ continues the chapter before'; toc.classList.add('muted');
+        toc.title = 'Not in the table of contents: in the audiobook it is part of the chapter before it';
+      }
+      td2.append(toc);
+    }
+    td2.append(prev);
     const td3 = document.createElement('td'); td3.className = 'c-num'; td3.textContent = fmtInt(c.chars);
     const td4 = document.createElement('td');
     const statusText = { done: '✓ done', running: '● reading', planned: 'planned', skipped: 'skipped (empty)', annotated: '✎ annotated' }[c.status] || '';

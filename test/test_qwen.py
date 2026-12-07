@@ -798,6 +798,8 @@ class CoreQwenTest(unittest.TestCase):
             with zipfile.ZipFile(out / 'story_readalong.epub') as z:
                 self.assertTrue(any(n.endswith('.smil') for n in z.namelist()))
             self.assertEqual(len(list(out.glob('*.qwen.wav'))), 1)
+            self.assertEqual(len(list(out.glob('*.marks.json'))), 1)
+            self.assertIn('title=Chapter 1\n', (out / 'chapters.txt').read_text())  # #2 is chapter_1.xhtml
             designs, clones = len(fake.designs), len(fake.clones)
             kinds.clear()
             run()  # nothing changed: no model is even loaded

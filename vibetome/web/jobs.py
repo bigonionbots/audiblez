@@ -104,6 +104,25 @@ def building_message(step, done=None, total=None):
     return f'Building ({step})…'
 
 
+def add_toc_titles(job, epub_path):
+    """Set chapters[].toc (the table-of-contents titles pointing into each section) and has_toc."""
+    try:
+        import ebooklib
+        from ebooklib import epub
+        from vibetome import toc
+        book = epub.read_epub(str(epub_path))
+        entries = toc.toc_entries(book)
+        # chapter indexes count documents in this order (core.find_document_chapters_and_extract_texts)
+        names = [item.get_name() for item in book.get_items() if item.get_type() == ebooklib.ITEM_DOCUMENT]
+    except Exception:
+        job['has_toc'] = False
+        return
+    for c in job['chapters']:
+        name = names[c['index']] if c['index'] < len(names) else None
+        c['toc'] = [t for t, _ in toc.section_entries(entries, name)] if name else []
+    job['has_toc'] = bool(entries)
+
+
 def book_series(epub_path):
     """The series name from an EPUB's metadata (calibre:series, or EPUB 3 belongs-to-collection), or None."""
     import zipfile
@@ -181,6 +200,9 @@ class JobStore:
                 continue
             self.jobs[job['id']] = job
             loaded.append(job)
+            if 'has_toc' not in job:  # made before chapter titles came from the table of contents
+                add_toc_titles(job, job_json.parent / 'book.epub')
+                self.save(job)
             if (job.get('abs') or {}).get('state') == 'uploading':  # the process stopped mid-upload
                 job['abs'].update(state='failed', message='Interrupted by a restart; send it again')
                 self.save(job)
@@ -244,6 +266,8 @@ class JobStore:
             shutil.rmtree(job_dir, ignore_errors=True)
             raise
 
+        from vibetome import toc
+        entries = toc.toc_entries(book)
         title = meta_title[0][0] if meta_title else Path(original_filename).stem
         job = {
             'id': job_id,
@@ -272,6 +296,7 @@ class JobStore:
                     'name': c.get_name(),
                     'chars': len(c.extracted_text),
                     'preview': chapter_beginning_one_liner(c, 160),
+                    'toc': [t for t, _ in toc.section_entries(entries, c.get_name())],
                     'auto': id(c) in good,
                     'selected': id(c) in good,
                     'status': '',
@@ -286,6 +311,7 @@ class JobStore:
             'started_at': None,
             'finished_at': None,
             'output_size': None,
+            'has_toc': bool(entries),   # chapters[].toc: table-of-contents titles in each section
         }
         with self.lock:
             self.jobs[job_id] = job

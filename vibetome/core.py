@@ -27,6 +27,8 @@ from kokoro import KPipeline
 from ebooklib import epub
 from pick import pick
 
+from vibetome import toc
+
 sample_rate = 24000
 
 
@@ -226,6 +228,7 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
         blender = emotion.VoiceBlender(pipeline)
 
     chapter_wav_files = []
+    wav_chapters = {}  # wav path -> chapter, for the m4b chapter titles
     readalong_chapters = []  # (zip path, wav path, timing path)
     for i, chapter in enumerate(selected_chapters, start=1):
         if max_chapters and i > max_chapters: break
@@ -248,6 +251,7 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
                 print(f'Annotations or emotion map changed for chapter {i}, regenerating')
                 chapter_wav_path.unlink()
         chapter_wav_files.append(chapter_wav_path)
+        wav_chapters[chapter_wav_path] = chapter
         timing_path = chapter_wav_path.with_suffix('.timing.json')
         if readalong:
             readalong_chapters.append((chapter.ra_zip_path, chapter_wav_path, timing_path))
@@ -270,8 +274,9 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
             raise RuntimeError(f'Chapter {i} has no audio after synthesis')
         elif annotate:
             used = {}
-            # With readalong, record timings too, in the same format readalong.synthesize_chapter uses.
-            timing = {'version': 1, 'digest': ra.blocks_digest(chapter.ra_blocks)} if readalong else None
+            # Timings in the format readalong.synthesize_chapter uses: saved for read-along, and
+            # always as paragraph start times (.marks.json) for the m4b's chapter marks.
+            timing = {'version': 1, 'digest': ra.blocks_digest(chapter.ra_blocks)} if readalong else {'version': 1}
             audio_segments = emotion.synthesize_chapter(
                 pipeline, blender, emap, chapter.emo_paragraphs, chapter_ann, voice, speed, intro_text=intro or None,
                 on_progress=lambda n: advance_progress(stats, n, post_event), max_sentences=max_sentences, stats=used,
@@ -290,6 +295,8 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
             soundfile.write(chapter_wav_path, final_audio, sample_rate)
             if readalong:
                 ra.save_timing(timing_path, timing)
+            if annotate and timing:
+                toc.save_marks(chapter_wav_path.with_suffix('.marks.json'), timing)
             if annotate or qwen:
                 fingerprint_path.write_text(fingerprint)
             end_time = time.time()
@@ -306,7 +313,8 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
 
     if has_ffmpeg:
         if post_event: post_event('CORE_BUILDING', step='m4b')
-        create_index_file(title, creator, chapter_wav_files, output_folder)
+        marks = m4b_chapters(book, file_path, chapter_wav_files, wav_chapters)
+        create_index_file(title, creator, chapter_wav_files, output_folder, marks)
         create_m4b(chapter_wav_files, filename, cover_image, output_folder)
         if readalong and readalong_chapters:
             print('Creating read-along EPUB...')
@@ -405,13 +413,14 @@ def synthesize_qwen_chapters(chapters, devices, bank, lang, readalong, stats, po
                 try:
                     start = time.time()
                     event('CORE_CHAPTER_STARTED', chapter_index=chapter.chapter_index)
-                    timing = {'version': 1, 'digest': ra.blocks_digest(chapter.ra_blocks)} if readalong else None
+                    timing = {'version': 1, 'digest': ra.blocks_digest(chapter.ra_blocks)} if readalong else {'version': 1}
                     audio = tts_qwen.synthesize_chapter(cloner, bank, chapter.qwen_units, chapter.emo_paragraphs,
                                                         timing=timing, aligner=aligner, on_progress=progress)
                     wav = chapter.qwen_wav
                     soundfile.write(wav, np.concatenate(audio), sample_rate)
                     if readalong:
                         ra.save_timing(wav.with_suffix('.timing.json'), timing)
+                    toc.save_marks(wav.with_suffix('.marks.json'), timing)  # for the m4b's chapter marks
                     wav.with_suffix('.fingerprint').write_text(chapter.qwen_fingerprint)
                     chapter.qwen_done = True
                     roles = sorted({u['role'].lstrip('@') for u in chapter.qwen_units})
@@ -793,9 +802,43 @@ def probe_duration(file_name):
     return float(proc.stdout.strip())
 
 
-def create_index_file(title, creator, chapter_mp3_files, output_folder):
+def m4b_chapters(book, file_path, wavs, wav_chapters):
+    """[(start, end, title)] for the m4b, from the book's table of contents (see toc.py), or None
+    to number the sections as before (no TOC, or anything going wrong: the audiobook matters more)."""
+    from vibetome import readalong as ra, toc
+    try:
+        entries = toc.toc_entries(book)
+        sections = []
+        for wav in wavs:
+            c = wav_chapters[wav]
+            duration = probe_duration(wav)
+            mine = toc.section_entries(entries, c.get_name())
+            first = next((ln.strip().rstrip('.') for ln in c.extracted_text.splitlines() if ln.strip()), '')
+            marks = []
+            if mine:
+                found, texts = toc.section_marks(ra.read_zip_member(file_path, ra.chapter_zip_path(file_path, c.file_name)),
+                                                 mine)
+                times = toc.load_times(wav)
+                marks = [(t, toc.estimate_time(b, texts, duration, times)) for t, b in found]
+            sections.append({'duration': duration, 'marks': marks, 'fallback': first[:80] or c.get_name()})
+        result = toc.chapters(sections, has_toc=bool(entries))
+        print('Audiobook chapters: ' + ', '.join(f"{t} ({strfdelta(b - a, '{H}:{M:02}:{S:02}')})" for a, b, t in result))
+        return result
+    except Exception as e:
+        print(f'Could not take chapter titles from the table of contents ({type(e).__name__}: {e}); numbering them')
+        return None
+
+
+def create_index_file(title, creator, chapter_mp3_files, output_folder, chapters=None):
+    """chapters: [(start, end, title)] in seconds (m4b_chapters), or None for one numbered chapter per file."""
+    def esc(v):  # FFMETADATA escaping
+        return ''.join('\\' + ch if ch in '=;#\\\n' else ch for ch in str(v))
     with open(Path(output_folder) / "chapters.txt", "w", encoding="utf-8") as f:
-        f.write(f";FFMETADATA1\ntitle={title}\nartist={creator}\n\n")
+        f.write(f";FFMETADATA1\ntitle={esc(title)}\nartist={esc(creator)}\n\n")
+        if chapters:
+            for a, b, t in chapters:
+                f.write(f"[CHAPTER]\nTIMEBASE=1/1000\nSTART={int(a * 1000)}\nEND={int(b * 1000)}\ntitle={esc(t)}\n\n")
+            return
         start = 0
         i = 0
         for c in chapter_mp3_files:

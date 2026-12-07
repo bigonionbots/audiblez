@@ -200,6 +200,7 @@ th.c-num { text-align: right; }
 .ch-name { font-weight: 600; overflow-wrap: anywhere; }
 .ch-auto { font-size: .7rem; color: var(--accent); margin-left: 6px; font-weight: 600; }
 .ch-preview { color: var(--muted); font-size: .8rem; overflow-wrap: anywhere; }
+.ch-toc { font-size: .8rem; overflow-wrap: anywhere; margin: 1px 0; }
 .chapters .st { font-size: .78rem; white-space: nowrap; }
 .st.done { color: var(--ok); }
 .st.running { color: var(--info); font-weight: 600; }

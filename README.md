@@ -34,6 +34,10 @@ Upload an `.epub`, pick the engine, voice and chapters, and press **Start**. Job
 state is kept in `./data`, so you can close the browser; unfinished jobs resume after a restart. When a book is
 done you can play the `.m4b` in the browser and download it and the read-along EPUB.
 
+The `.m4b`'s chapters follow the book's table of contents, not its files: titles come from the contents, a
+chapter that starts partway through a file is split there, and untitled files or very short pages (a part title)
+are folded into a neighbouring chapter. The chapter table shows each section's contents titles.
+
 The web UI has no authentication. Don't expose it to the internet without a reverse proxy with auth in front.
 
 | Variable | Default | Meaning |
