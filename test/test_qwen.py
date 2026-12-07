@@ -724,6 +724,10 @@ class CoreQwenTest(unittest.TestCase):
             steps = [kw.get('step') for n, kw in events if n == 'CORE_BUILDING']
             self.assertEqual(steps[0], 'cast')
             self.assertIn(('CORE_BUILDING', {'step': 'voices', 'done': len(clips), 'total': len(clips)}), events)
+            from vibetome.web.jobs import building_message  # the web UI turns every one into a status line
+            for n, kw in events:
+                if n == 'CORE_BUILDING':
+                    self.assertTrue(building_message(kw['step'], kw.get('done'), kw.get('total')))
             kinds.clear()
             run()  # everything is ready: nothing is designed again, no model loads
             self.assertEqual((kinds, len(fake.designs)), ([], len(clips)))

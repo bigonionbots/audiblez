@@ -90,6 +90,20 @@ def freest_gpu(devices):
         return devices[0]
 
 
+def building_message(step, done=None, total=None):
+    """The status line for a CORE_BUILDING event. done/total only come with the counted steps."""
+    counted = done is not None and total
+    if step == 'm4b':
+        return 'Building the audiobook (.m4b)…'
+    if step == 'cast':
+        return 'Casting characters and describing their voices…'
+    if step == 'voices':
+        return f'Designing reference voices: {done} of {total}' if counted else 'Designing reference voices…'
+    if step == 'epub':
+        return f'Building the read-along EPUB: chapter {done + 1} of {total}' if counted else 'Building the read-along EPUB…'
+    return f'Building ({step})…'
+
+
 def book_series(epub_path):
     """The series name from an EPUB's metadata (calibre:series, or EPUB 3 belongs-to-collection), or None."""
     import zipfile
@@ -635,10 +649,7 @@ class JobStore:
                     job['message'] = f"Annotating emotions: paragraph {kw['done']} of {kw['total']}"
                 elif name == 'CORE_BUILDING':
                     job['building'] = {'step': kw['step'], 'done': kw.get('done'), 'total': kw.get('total')}
-                    if kw['step'] == 'm4b':
-                        job['message'] = 'Building the audiobook (.m4b)…'
-                    else:
-                        job['message'] = f"Building the read-along EPUB: chapter {kw['done'] + 1} of {kw['total']}"
+                    job['message'] = building_message(kw['step'], kw.get('done'), kw.get('total'))
                 elif name == 'CORE_FINISHED':
                     job['building'] = None
                     job['message'] = 'Finishing…'
