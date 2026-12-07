@@ -6,7 +6,9 @@ the same three members and pass an instance to annotations.annotate_book():
     name: str                                   short engine id, recorded in the sidecar
     describe() -> dict                          settings recorded in the sidecar
     check() -> None                             raise LLMUnavailable if it can't be used
-    chat_json(system, user, schema) -> str      return the model's raw JSON text
+    chat_json(system, user, schema, max_tokens=None) -> str
+                                                return the model's raw JSON text; max_tokens caps
+                                                the answer (callers size it to what they expect)
 
 Uses only the standard library (urllib), so it adds no dependency.
 """
@@ -35,12 +37,19 @@ class OllamaEngine:
     # of a longer prompt (the system prompt). Casting sends long speaker lists, so set it explicitly;
     # one value for every call, because changing it makes Ollama reload the model.
     NUM_CTX = 8192
+    # Without a cap a model can ramble on some prompts (repeating spans, never closing the JSON) until
+    # the request times out: one night-long annotation run lost 3.5 hours that way. A capped answer
+    # that runs out ends in seconds and is retried. The timeout then only has to cover loading the
+    # model plus generating max_tokens at a slow 10 tokens/s.
+    DEFAULT_MAX_TOKENS = 2048
+    LOAD_SECONDS = 120
 
-    def __init__(self, url=None, model=None, temperature=0.2, timeout=300, keep_alive="30m", num_ctx=NUM_CTX):
+    def __init__(self, url=None, model=None, temperature=0.2, timeout=None, keep_alive="30m", num_ctx=NUM_CTX):
         self.url = (url or os.environ.get('OLLAMA_URL') or DEFAULT_URL).rstrip('/')
         self.model = model or os.environ.get('OLLAMA_MODEL') or DEFAULT_MODEL
         self.temperature = temperature
-        self.timeout = timeout
+        self.timeout = timeout or 300  # for requests without an answer to generate
+        self.fixed_timeout = timeout
         self.keep_alive = keep_alive
         self.num_ctx = num_ctx
 
@@ -92,15 +101,21 @@ class OllamaEngine:
             raise LLMUnavailable(f'Ollama model {self.model!r} not found at {self.url} '
                                  f'(available: {", ".join(models) or "none"}). Pull it with: ollama pull {self.model}')
 
-    def chat_json(self, system, user, schema):
+    def timeout_for(self, max_tokens):
+        return self.fixed_timeout or self.LOAD_SECONDS + max_tokens // 10
+
+    def chat_json(self, system, user, schema, max_tokens=None):
+        limit = max(64, int(max_tokens or self.DEFAULT_MAX_TOKENS))
         resp = self._request('/api/chat', {
             'model': self.model,
             'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': user}],
             'format': schema,
             'stream': False,
             'keep_alive': self.keep_alive,
-            'options': {'temperature': self.temperature, 'num_ctx': self.num_ctx},
-        })
+            'options': {'temperature': self.temperature, 'num_ctx': self.num_ctx, 'num_predict': limit},
+        }, timeout=self.timeout_for(limit))
+        if resp.get('done_reason') == 'length':
+            raise LLMError(f'the answer ran past {limit} tokens (the model rambled)')
         content = (resp.get('message') or {}).get('content')
         if not isinstance(content, str):
             raise LLMError('Ollama response has no message content')

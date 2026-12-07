@@ -436,7 +436,8 @@ def describe_characters(cast, characters, store, llm, batch=4, log=print, _retry
                 parts.append('Some of their lines:\n' + '\n'.join(f'- {x}' for x in ev['lines']))
             blocks.append('\n'.join(parts))
         try:
-            result = llm.chat_json(DESCRIBE_PROMPT, header + '\n\n'.join(blocks), DESCRIBE_SCHEMA)
+            result = llm.chat_json(DESCRIBE_PROMPT, header + '\n\n'.join(blocks), DESCRIBE_SCHEMA,
+                                  max_tokens=200 + 160 * len(group))
             result = json.loads(result) if isinstance(result, (str, bytes)) else result
         except Exception as e:
             log(f'Describing {", ".join(group)} failed ({e}); keeping their current descriptions')
@@ -480,10 +481,12 @@ def suggest_cast(cast, speakers, llm=None, max_characters=40, log=print, store=N
     groups = None
     if llm is not None:
         try:
-            listing = '\n'.join(f'- {n} ({c} lines): {s}' for n, c, s in todo[:150])
+            asked = todo[:150]
+            listing = '\n'.join(f'- {n} ({c} lines): {s}' for n, c, s in asked)
             known = [n for n in cast.characters]
             extra = f'\nAlready cast characters (you may put names in their group): {", ".join(known)}' if known else ''
-            result = llm.chat_json(CAST_PROMPT, f'SPEAKERS:\n{listing}{extra}', CAST_SCHEMA)
+            result = llm.chat_json(CAST_PROMPT, f'SPEAKERS:\n{listing}{extra}', CAST_SCHEMA,
+                                  max_tokens=300 + 40 * len(asked))
             result = json.loads(result) if isinstance(result, (str, bytes)) else result
             pool = {n.lower(): n for n in list(lines) + known}
             groups, seen = [], set()

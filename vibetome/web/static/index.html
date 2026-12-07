@@ -242,6 +242,11 @@
               <datalist id="ollama-models"></datalist>
               <small class="muted models-hint"></small>
             </label>
+            <label class="field" data-qwen>
+              <span>Casting model <span class="muted small">(Qwen voices)</span></span>
+              <input type="text" data-field="cast-model" list="ollama-models" spellcheck="false" placeholder="same as Model">
+              <small class="muted">Groups names and writes voice descriptions: a few calls, so a bigger model is cheap here.</small>
+            </label>
           </div>
           <label class="check"><input type="checkbox" data-field="annotate-only"> <span class="annotate-only-text">Annotate only: write the annotation file, no audio</span></label>
           <div class="annotation-file" hidden>

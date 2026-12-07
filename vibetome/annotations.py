@@ -72,6 +72,8 @@ SCHEMA = {
     'required': ['spans'],
 }
 
+SPAN_TOKENS = 80  # answer budget per span (generous: a span's JSON is about 45 tokens)
+
 SYSTEM_PROMPT = f"""You annotate novel text for an expressive audiobook narrator.
 You receive the CURRENT paragraph already split into numbered spans (narration or dialogue),
 plus the previous and next paragraphs as context. Annotate ONLY the spans of the current paragraph.
@@ -219,10 +221,11 @@ def annotate_paragraph(engine, paragraph, prev_text=None, next_text=None, retrie
     LLMUnavailable from the engine propagates, so the caller can abort the pass."""
     from vibetome.llm_ollama import LLMUnavailable
     user = build_user_prompt(paragraph, prev_text, next_text)
+    max_tokens = 150 + SPAN_TOKENS * len(paragraph.spans)  # a span's JSON is about 45 tokens
     last_error = None
     for attempt in range(retries + 1):
         try:
-            raw = engine.chat_json(SYSTEM_PROMPT, user, SCHEMA)
+            raw = engine.chat_json(SYSTEM_PROMPT, user, SCHEMA, max_tokens=max_tokens)
             return validate_spans(raw, paragraph.spans), ('ok' if attempt == 0 else 'retried')
         except LLMUnavailable:
             raise

@@ -195,7 +195,7 @@ class RecordingLLM:
     def check(self):
         pass
 
-    def chat_json(self, system, user, schema):
+    def chat_json(self, system, user, schema, max_tokens=None):
         self.prompts.append((system, user))
         return json.dumps(self.answers.pop(0)) if self.answers else '{}'
 
@@ -657,6 +657,47 @@ class ReleaseLLMTest(unittest.TestCase):
         finally:
             server.shutdown()
         self.assertFalse(OllamaEngine(url='http://127.0.0.1:9', model='x').unload())  # unreachable: no error
+
+    def test_answers_are_capped(self):
+        from vibetome.llm_ollama import OllamaEngine, LLMError
+        eng, sent = OllamaEngine(url='http://x', model='m'), []
+
+        def fake(path, payload=None, timeout=None):
+            sent.append((payload['options']['num_predict'], timeout))
+            return {'message': {'content': '{}'}, 'done_reason': reply}
+        eng._request = fake
+        reply = 'stop'
+        self.assertEqual(eng.chat_json('s', 'u', {}, max_tokens=300), '{}')
+        self.assertEqual(sent[-1], (300, eng.LOAD_SECONDS + 30))  # the timeout scales with the cap
+        eng.chat_json('s', 'u', {})
+        self.assertEqual(sent[-1][0], eng.DEFAULT_MAX_TOKENS)
+        reply = 'length'  # a rambling answer fails at once (and is retried) instead of timing out
+        with self.assertRaisesRegex(LLMError, 'ran past 300 tokens'):
+            eng.chat_json('s', 'u', {}, max_tokens=300)
+        self.assertEqual(OllamaEngine(url='http://x', timeout=42).timeout_for(5000), 42)
+
+    def test_annotation_budget_follows_span_count(self):
+        caps = []
+
+        class Capped(FakeEngine):
+            def chat_json(self, system, user, schema, max_tokens=None):
+                caps.append(max_tokens)
+                return super().chat_json(system, user, schema)
+        text = 'He said, “Go.” She left.'
+        para = seg.Paragraph(0, text, spans=seg.split_spans(text))
+        ann.annotate_paragraph(Capped(), para, log=lambda *_: None)
+        self.assertEqual(caps, [150 + ann.SPAN_TOKENS * len(para.spans)])
+
+    def test_casting_model_replaces_the_annotation_model(self):
+        from vibetome import core
+        with mock.patch.object(core, 'release_llm') as rel:
+            core.switch_llm(None, 'u', 'small', 'big')
+            rel.assert_called_once_with(None, 'u', 'small')
+            rel.reset_mock()
+            for same in ('small', None, ''):
+                core.switch_llm(None, 'u', 'small', same)
+            core.switch_llm(object(), 'u', 'small', 'big')  # an engine object does both jobs
+            rel.assert_not_called()
 
 
 class AllGpusSchedulingTest(unittest.TestCase):

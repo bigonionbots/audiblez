@@ -38,7 +38,7 @@ class FakeEngine:
     def check(self):
         pass
 
-    def chat_json(self, system, user, schema):
+    def chat_json(self, system, user, schema, max_tokens=None):
         self.calls += 1
         if self.fail_after is not None and self.calls > self.fail_after:
             raise KeyboardInterrupt('simulated interruption')

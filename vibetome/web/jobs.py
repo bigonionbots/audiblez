@@ -263,6 +263,7 @@ class JobStore:
             'annotate_only': False,
             'ollama_url': None,
             'ollama_model': None,
+            'cast_model': None,         # Ollama model for casting (Qwen); None = ollama_model
             'annotation': None,         # {'done': n, 'total': m} while the LLM pass runs
             'annotations_size': None,
             'chapters': [
@@ -293,7 +294,8 @@ class JobStore:
 
     def start(self, job_id, voice, speed, chapter_indexes, device=None, readalong='word', annotation=None,
               engine='kokoro', readalong_bitrate='48k'):
-        """annotation: None, or {'annotate': bool, 'annotate_only': bool, 'ollama_url': str, 'ollama_model': str}.
+        """annotation: None, or {'annotate': bool, 'annotate_only': bool, 'ollama_url': str, 'ollama_model': str,
+        'cast_model': str (casting, Qwen only; defaults to ollama_model)}.
         engine: 'kokoro' or 'qwen' (Qwen3-TTS; voices come from the book's cast)."""
         if engine not in ('kokoro', 'qwen'):
             raise ValueError(f'Unknown engine {engine}')
@@ -315,7 +317,7 @@ class JobStore:
                 c['status'] = 'planned' if c['selected'] else ''
             job.update(annotate=annotate, annotate_only=bool(annotation.get('annotate_only')),
                        ollama_url=annotation.get('ollama_url') or None, ollama_model=annotation.get('ollama_model') or None,
-                       annotation=None, building=None)
+                       cast_model=annotation.get('cast_model') or None, annotation=None, building=None)
             job.update(voice=voice, speed=speed, device=device, readalong=readalong or None, epub_size=None, engine=engine,
                        readalong_bitrate=readalong_bitrate,
                        state='queued', message='', progress=0, eta=None,
@@ -455,7 +457,7 @@ class JobStore:
         if action in ('suggest', 'describe'):
             from vibetome.llm_ollama import OllamaEngine
             llm = OllamaEngine(url=kw.get('ollama_url') or job.get('ollama_url'),
-                               model=kw.get('ollama_model') or job.get('ollama_model'))
+                               model=kw.get('ollama_model') or job.get('cast_model') or job.get('ollama_model'))
             if action == 'describe':
                 return cast_edits.describe(job_dir, kw['name'], llm, emap)
             return cast_edits.suggest(job_dir, llm, emap)
@@ -683,7 +685,7 @@ class JobStore:
                       annotate_only=job.get('annotate_only', False), ollama_url=job.get('ollama_url'),
                       ollama_model=job.get('ollama_model'), emotion_map=self.emotion_map, annotations_path=sidecar,
                       engine=job.get('engine') or 'kokoro', cast_path=out_dir / 'book.cast.json',
-                      readalong_bitrate=job.get('readalong_bitrate') or '48k')
+                      readalong_bitrate=job.get('readalong_bitrate') or '48k', cast_model=job.get('cast_model'))
             m4b = out_dir / 'book.m4b'
             readalong_epub = out_dir / 'book_readalong.epub'
             with self.lock:

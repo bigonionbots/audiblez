@@ -131,6 +131,7 @@ async function selectJob(id) {
     annotateOnly: job.state === 'draft' ? false : !!job.annotate_only,
     ollamaUrl: job.ollama_url || localStorageGet('ollama_url') || info.ollama.url,
     ollamaModel: job.ollama_model || localStorageGet('ollama_model') || info.ollama.model,
+    castModel: job.state === 'draft' ? (localStorageGet('cast_model') ?? info.ollama.cast_model ?? '') : (job.cast_model || ''),
     selected: new Set(job.chapters.filter(c => c.selected).map(c => c.index)),
     engine: job.state === 'draft' ? (localStorageGet('engine') || 'kokoro') : (job.engine || 'kokoro'),
     readalongBitrate: job.state === 'draft' ? (localStorageGet('readalong_bitrate') || '48k') : (job.readalong_bitrate || '64k'),
@@ -227,7 +228,8 @@ function setupEmotionBox(root) {
   const url = $('[data-field=ollama-url]', root), model = $('[data-field=ollama-model]', root);
   $('.emotion-map-path', root).textContent = info.emotion_map;
   annotate.checked = edit.annotate; only.checked = edit.annotateOnly;
-  url.value = edit.ollamaUrl; model.value = edit.ollamaModel;
+  const castModel = $('[data-field=cast-model]', root);
+  url.value = edit.ollamaUrl; model.value = edit.ollamaModel; castModel.value = edit.castModel;
   const sync = () => {
     box.classList.toggle('off', !edit.annotate);
     updateReadalongHint(); updateSummary();
@@ -240,6 +242,7 @@ function setupEmotionBox(root) {
   only.onchange = () => { edit.annotateOnly = only.checked; updateSummary(); };
   url.onchange = () => { edit.ollamaUrl = url.value.trim(); localStorageSet('ollama_url', edit.ollamaUrl); refreshModels(); };
   model.onchange = () => { edit.ollamaModel = model.value.trim(); localStorageSet('ollama_model', edit.ollamaModel); };
+  castModel.onchange = () => { edit.castModel = castModel.value.trim(); localStorageSet('cast_model', edit.castModel); };
   $('[data-field=annotations-upload]', root).onchange = e => { const f = e.target.files[0]; if (f) uploadAnnotations(f); e.target.value = ''; };
   sync();
   if (edit.annotate) refreshModels();
@@ -977,7 +980,7 @@ async function startJob() {
         voice: edit.voice, speed: edit.speed, chapters: [...edit.selected], device: edit.device,
         readalong: edit.annotate && edit.annotateOnly ? 'off' : edit.readalong,
         annotate: edit.annotate, annotate_only: edit.annotate && edit.annotateOnly,
-        ollama_url: edit.ollamaUrl, ollama_model: edit.ollamaModel, engine: edit.engine,
+        ollama_url: edit.ollamaUrl, ollama_model: edit.ollamaModel, cast_model: edit.castModel || null, engine: edit.engine,
         readalong_bitrate: edit.readalongBitrate,
       }),
     });
@@ -1191,6 +1194,7 @@ function applyEngine() {
   if (!view) return;
   const qwen = edit.engine === 'qwen';
   view.querySelectorAll('[data-kokoro]').forEach(el => { el.hidden = qwen; });
+  view.querySelectorAll('[data-qwen]').forEach(el => { el.hidden = !qwen; });
   $('.annotate-only-text', view).textContent = qwen
     ? 'Prepare only: annotate, cast the characters and design their voices, no audio'
     : 'Annotate only: write the annotation file, no audio';
@@ -1321,7 +1325,7 @@ async function castSuggest(btn) {
   try {
     cast = Object.assign(await api(`/api/jobs/${current.id}/cast/suggest`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ollama_url: edit.ollamaUrl, ollama_model: edit.ollamaModel }),
+      body: JSON.stringify({ ollama_url: edit.ollamaUrl, ollama_model: edit.castModel || edit.ollamaModel }),
     }), { state: current.state });
   } catch (e) { alert(`Could not cast: ${e.message}`); }
   btn.textContent = label;
@@ -1334,7 +1338,7 @@ async function castDescribe(btn) {
   try {
     cast = Object.assign(await api(`/api/jobs/${current.id}/cast/describe`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: btn.dataset.name, ollama_url: edit.ollamaUrl, ollama_model: edit.ollamaModel }),
+      body: JSON.stringify({ name: btn.dataset.name, ollama_url: edit.ollamaUrl, ollama_model: edit.castModel || edit.ollamaModel }),
     }), { state: current.state });
     renderCast();
   } catch (e) { alert(`Could not describe: ${e.message}`); btn.disabled = false; btn.textContent = label; }

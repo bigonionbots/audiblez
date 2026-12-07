@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import argparse
+import os
 import sys
 
 from vibetome.voices import voices, available_voices_str
@@ -32,6 +33,8 @@ def cli_main():
                      help='Only run the annotation pass and write <book>.annotations.json (no audio)')
     emo.add_argument('--ollama-url', default=None, help='Ollama server (default: $OLLAMA_URL or http://localhost:11434)')
     emo.add_argument('--ollama-model', default=None, help='Ollama model (default: $OLLAMA_MODEL or qwen2.5:7b-instruct)')
+    emo.add_argument('--cast-model', default=None,
+                     help='Ollama model for casting with --engine qwen (default: $OLLAMA_CAST_MODEL or the --ollama-model)')
     emo.add_argument('--emotion-map', default=None, metavar='FILE', help='YAML/JSON emotion map (see README)')
     emo.add_argument('--annotations', default=None, metavar='FILE',
                      help='Annotation sidecar path (default: <output>/<book>.annotations.json)')
@@ -60,7 +63,8 @@ def cli_main():
     from vibetome.core import main
     main(args.epub_file_path, args.voice, args.pick, args.speed, args.output, readalong=args.readalong,
          annotate=args.annotate, annotate_only=args.annotate_only, ollama_url=args.ollama_url,
-         ollama_model=args.ollama_model, emotion_map=args.emotion_map, annotations_path=args.annotations,
+         ollama_model=args.ollama_model, cast_model=args.cast_model or os.environ.get('OLLAMA_CAST_MODEL'),
+         emotion_map=args.emotion_map, annotations_path=args.annotations,
          chapter_numbers=parse_chapter_list(args.chapters), engine=args.engine,
          cast_path=args.cast, readalong_bitrate=args.readalong_bitrate, device='cuda' if args.cuda and args.engine == 'qwen' else None)
 

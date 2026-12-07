@@ -15,7 +15,8 @@ services:
       # VIBETOME_QWEN_BATCH: "12/1400"   # lines/characters per cloning batch (default: by GPU memory)
       # VIBETOME_QWEN_COMPILE: auto      # torch.compile the audio decoder: auto (12-line batches) | on | off
       OLLAMA_URL: http://ollama:11434        # emotion annotation pass (optional)
-      OLLAMA_MODEL: qwen2.5:7b-instruct
+      OLLAMA_MODEL: qwen2.5:7b-instruct      # annotation: thousands of calls, 7B is enough
+      OLLAMA_CAST_MODEL: qwen2.5:14b-instruct  # Qwen casting: a few calls, worth the bigger model
     restart: unless-stopped
     deploy:
       resources:

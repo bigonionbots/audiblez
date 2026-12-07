@@ -73,7 +73,7 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
          max_chapters=None, max_sentences=None, selected_chapters=None, post_event=None, device=None, readalong=None,
          annotate=False, annotate_only=False, ollama_url=None, ollama_model=None, emotion_map=None,
          annotations_path=None, llm_engine=None, chapter_numbers=None, engine='kokoro', cast_path=None,
-         readalong_bitrate=None, devices=None):
+         readalong_bitrate=None, devices=None, cast_model=None):
     """readalong: None, or 'word' / 'sentence' / 'paragraph' to also write <book>_readalong.epub
     (EPUB 3 Media Overlays) with that highlighting granularity. Word timings exist only for
     English voices; other languages fall back to sentence highlighting. readalong_bitrate: AAC
@@ -87,6 +87,9 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
     (a "prepare" run), so the cast can be reviewed and previewed before any audio is made.
     emotion_map: path to a YAML/JSON emotion map (defaults: emotion_map.default.yaml).
     llm_engine: an engine object to use instead of Ollama (see llm_ollama.py).
+    cast_model: the Ollama model for casting (grouping speakers, describing voices); defaults to
+    ollama_model. Casting is a few calls that benefit most from a bigger model, while annotation is
+    thousands of calls, so e.g. qwen2.5:7b-instruct annotates and qwen2.5:14b-instruct casts.
     chapter_numbers: 1-based numbers from the chapter table, to select chapters directly.
 
     engine: 'kokoro' (fast; `voice` and `speed` apply) or 'qwen' (Qwen3-TTS: natural voices at
@@ -156,8 +159,9 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
         if annotate_only:
             print(f'Annotations written to {store.path} (annotate-only: no audio generated)')
             if qwen:
-                prepare_voices(file_path, output_folder, cast_path, store, emap, llm_engine, ollama_url, ollama_model,
-                               device, language, post_event)
+                switch_llm(llm_engine, ollama_url, ollama_model, cast_model)
+                prepare_voices(file_path, output_folder, cast_path, store, emap, llm_engine, ollama_url,
+                               cast_model or ollama_model, device, language, post_event)
             else:
                 release_llm(llm_engine, ollama_url, ollama_model)
             if post_event: post_event('CORE_FINISHED')
@@ -171,9 +175,12 @@ def main(file_path, voice, pick_manually, speed, output_folder='.',
             store = None
             segment_chapters(file_path, selected_chapters)
         cast_file = Path(cast_path) if cast_path else tts_qwen.cast_path(output_folder, Path(file_path).stem)
-        cast = prepare_cast(cast_file, store, llm_engine if annotate else None, ollama_url, ollama_model, annotate)
         if annotate:
-            release_llm(llm_engine, ollama_url, ollama_model)
+            switch_llm(llm_engine, ollama_url, ollama_model, cast_model)
+        cast = prepare_cast(cast_file, store, llm_engine if annotate else None, ollama_url,
+                            cast_model or ollama_model, annotate)
+        if annotate:
+            release_llm(llm_engine, ollama_url, cast_model or ollama_model)
         bank = tts_qwen.VoiceBank(cast_file.with_name(cast_file.name.replace('.cast.json', '.voices')), cast,
                                   tts_qwen.qwen_settings(emap))
     texts = [c.extracted_text for c in selected_chapters]
@@ -340,6 +347,12 @@ def release_llm(llm_engine=None, ollama_url=None, ollama_model=None):
     unload = getattr(engine, 'unload', None)
     if unload and unload():
         print(f'Unloaded the LLM ({engine.model}) to free its GPU memory')
+
+
+def switch_llm(llm_engine, ollama_url, ollama_model, cast_model):
+    """Unload the annotation model before casting with a different one (both may not fit on one GPU)."""
+    if llm_engine is None and cast_model and cast_model != (ollama_model or None):
+        release_llm(None, ollama_url, ollama_model)
 
 
 def synthesize_qwen_chapters(chapters, devices, bank, lang, readalong, stats, post_event=None):

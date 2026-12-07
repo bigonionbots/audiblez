@@ -8,6 +8,7 @@ Configuration via environment variables:
     VIBETOME_KEEP_WAVS   '1' keeps per-chapter wavs after the .m4b is built (default: delete them)
     VIBETOME_MAX_UPLOAD_MB  upload size limit (default 200)
     OLLAMA_URL / OLLAMA_MODEL  defaults for the optional emotion annotation pass
+    OLLAMA_CAST_MODEL          default model for Qwen casting (empty: the annotation model)
 The emotion map used for annotated books is DATA_DIR/emotion_map.yaml (created from the
 packaged defaults on first start, so it can be edited).
 """
@@ -134,7 +135,8 @@ def info():
         'default_voice': 'af_heart',
         'max_upload_mb': MAX_UPLOAD // (1024 * 1024),
         'ollama': {'url': os.environ.get('OLLAMA_URL') or 'http://localhost:11434',
-                   'model': os.environ.get('OLLAMA_MODEL') or 'qwen2.5:7b-instruct'},
+                   'model': os.environ.get('OLLAMA_MODEL') or 'qwen2.5:7b-instruct',
+                   'cast_model': os.environ.get('OLLAMA_CAST_MODEL') or ''},
         'emotion_map': str(EMOTION_MAP),
         'engines': _engines(),
     }
@@ -196,6 +198,7 @@ class StartRequest(BaseModel):
     annotate_only: bool = False
     ollama_url: str | None = Field(None, max_length=300)
     ollama_model: str | None = Field(None, max_length=200)
+    cast_model: str | None = Field(None, max_length=200)   # casting with Qwen; empty = ollama_model
     engine: Literal['kokoro', 'qwen'] = 'kokoro'
     readalong_bitrate: Literal['32k', '48k', '64k'] = '48k'
 
@@ -211,7 +214,8 @@ def start_job(job_id: str, req: StartRequest):
         job = store.start(job_id, req.voice, req.speed, req.chapters, req.device,
                           None if req.readalong == 'off' else req.readalong,
                           annotation={'annotate': req.annotate, 'annotate_only': req.annotate_only,
-                                      'ollama_url': req.ollama_url, 'ollama_model': req.ollama_model},
+                                      'ollama_url': req.ollama_url, 'ollama_model': req.ollama_model,
+                                      'cast_model': req.cast_model},
                           engine=req.engine, readalong_bitrate=req.readalong_bitrate)
         return job | _extras(job)
     except ValueError as e:

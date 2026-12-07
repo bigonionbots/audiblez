@@ -43,7 +43,8 @@ The web UI has no authentication. Don't expose it to the internet without a reve
 | `VIBETOME_MAX_UPLOAD_MB` | `200` | upload size limit |
 | `VIBETOME_DATA_DIR` | `/data` | where books, job state and outputs are stored |
 | `VIBETOME_QWEN_BASE_MODEL` / `VIBETOME_QWEN_DESIGN_MODEL` | `Qwen/Qwen3-TTS-12Hz-1.7B-Base` / `…-VoiceDesign` | the Qwen3-TTS models (baked in at build time: `--build-arg QWEN_BASE_MODEL=…`) |
-| `OLLAMA_URL` / `OLLAMA_MODEL` | `http://ollama:11434` / `qwen2.5:7b-instruct` | the LLM for emotion annotation and casting |
+| `OLLAMA_URL` / `OLLAMA_MODEL` | `http://ollama:11434` / `qwen2.5:7b-instruct` | the LLM for emotion annotation (and casting, unless set below) |
+| `OLLAMA_CAST_MODEL` | `qwen2.5:14b-instruct` | the LLM for Qwen casting (grouping names, writing voice descriptions): only a few calls, so a bigger model costs little; empty means `OLLAMA_MODEL` |
 
 With several GPUs, each book has a **Device** setting. Books on different GPUs run in parallel; books on the same
 GPU queue. **All GPUs** makes a Qwen3-TTS book clone on every GPU at once, each card taking the next chapter when
@@ -160,6 +161,7 @@ vibetome book.epub -c --annotate -r word --engine qwen   # Qwen3-TTS with a cast
 |---|---|
 | `--annotate` / `--annotate-only` | run the annotation pass, then synthesize / stop after writing the sidecar |
 | `--ollama-url` / `--ollama-model` | server and model (defaults: `$OLLAMA_URL` / `$OLLAMA_MODEL`, else `http://localhost:11434` and `qwen2.5:7b-instruct`) |
+| `--cast-model` | Ollama model for casting with `--engine qwen` (default: `$OLLAMA_CAST_MODEL`, else `--ollama-model`) |
 | `--emotion-map FILE` | YAML or JSON emotion map (see below) |
 | `--annotations FILE` | sidecar path (default `<output>/<book>.annotations.json`) |
 | `--engine kokoro\|qwen`, `--cast FILE` | voice engine; Qwen cast file (default `<output>/<book>.cast.json`) |
